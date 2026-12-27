@@ -1,236 +1,128 @@
 (function () {
   'use strict';
 
-  // ── Wait for quranIndex to be ready ─────────────────────────────────────
-  // script.js loads the index asynchronously; poll until available.
+  const $ = (id) => document.getElementById(id);
 
-  let _ready = false;
-
-  function tryInit() {
-    if (typeof state !== 'undefined' && state.quranIndex) {
-      _ready = true;
-      buildSuraDropdown();
-      buildPageDropdown();
-    } else {
-      setTimeout(tryInit, 300);
-    }
-  }
-  tryInit();
+  /** Index of the riwaya chosen in the form (ayah counts differ per riwaya) */
+  let index = null;
 
   // ── Index helpers ────────────────────────────────────────────────────────
 
-  /** [{no, name}] for all 114 suras, in order */
-  function getSuras() {
-    const info = state.quranIndex?.sura_info || {};
-    return Object.keys(info)
-      .map(Number)
-      .sort((a, b) => a - b)
-      .map((no) => ({ no, name: info[no].name_ar }));
-  }
-
-  /** First (and canonical) page of a sura — from the index directly */
-  function getFirstPageOfSura(suraNo) {
-    return parseInt(state.quranIndex?.sura_to_page?.[String(suraNo)]) || null;
-  }
-
-  /** All pages that contain a given sura.
-   *  page_to_suras is a map of pageNo → [suraNo, ...], so we invert it. */
+  /** All pages that contain a given sura */
   function getPagesForSura(suraNo) {
-    const p2s = state.quranIndex?.page_to_suras || {};
-    return Object.keys(p2s)
+    return Object.keys(index.page_to_suras)
       .map(Number)
-      .filter((pg) => p2s[pg].includes(suraNo))
-      .sort((a, b) => a - b);
+      .filter((page) => index.page_to_suras[page].includes(suraNo));
   }
 
-  /** Sura numbers present on a given page */
-  function getSurasOnPage(pageNo) {
-    return state.quranIndex?.page_to_suras?.[String(pageNo)] || [];
+  /** Ayah numbers of a sura that start on a given page */
+  function getAyahsForSuraOnPage(suraNo, pageNo) {
+    const [firstSura, firstAyah] = index.page_start[pageNo - 1];
+    const nextPage = index.page_start[pageNo];
+    const from = firstSura === suraNo ? firstAyah : 1;
+    const to =
+      nextPage?.[0] === suraNo && nextPage[1] > 1
+        ? nextPage[1] - 1
+        : getAyahCount(suraNo, index);
+    return range(from, to);
   }
 
-  /** Total ayah count for a sura (from index — no fetch needed) */
-  function getAyahCountForSura(suraNo) {
-    return state.quranIndex?.sura_info?.[String(suraNo)]?.ayah_count || 0;
+  function range(from, to) {
+    return Array.from({ length: to - from + 1 }, (_, i) => from + i);
   }
 
-  // ── Async helpers (need page chunk) ──────────────────────────────────────
+  // ── Location dropdowns ───────────────────────────────────────────────────
 
-  /** Ayah numbers for a sura on a specific page — fetches the chunk if needed */
-  async function getAyahsForSuraOnPage(suraNo, pageNo) {
-    const ayahs = await loadPageChunk(pageNo); // loadPageChunk is global in script.js
-    return ayahs
-      .filter((a) => a.sura_no === suraNo)
-      .map((a) => a.aya_no)
-      .sort((a, b) => a - b);
+  function fillSelect(id, placeholder, options, value) {
+    const select = $(id);
+    const empty = new Option(placeholder, '', true);
+    empty.disabled = true;
+    select.replaceChildren(
+      empty,
+      ...options.map(([val, label]) => new Option(label, val)),
+    );
+    select.value = value ?? '';
+    if (value) clearFieldError(id);
   }
 
-  /** First ayah of a sura on a page — fetches chunk; falls back to 1 */
-  async function getFirstAyahOfSuraOnPage(suraNo, pageNo) {
-    const list = await getAyahsForSuraOnPage(suraNo, pageNo);
-    return list.length > 0 ? list[0] : 1;
+  /** Rebuild the sura, page and ayah lists so that they always agree. */
+  function fillLocation({ sura = null, page = null, aya = null } = {}) {
+    if (!index) return;
+    fillSelect(
+      'r-sura-ar',
+      'اختر السورة...',
+      Object.entries(index.sura_info).map(([no, info]) => [
+        no,
+        `${no}. ${info.name_ar}`,
+      ]),
+      sura,
+    );
+
+    const pages = sura ? getPagesForSura(sura) : range(1, TOTAL_PAGES);
+    if (sura && !pages.includes(page)) page = pages[0];
+    fillSelect(
+      'r-page',
+      'اختر الصفحة...',
+      pages.map((p) => [p, `صفحة ${p}`]),
+      page,
+    );
+
+    const ayahs = sura && page ? getAyahsForSuraOnPage(sura, page) : [];
+    fillSelect(
+      'r-aya',
+      'اختر الآية...',
+      ayahs.map((n) => [n, `آية ${n}`]),
+      ayahs.includes(aya) ? aya : ayahs[0],
+    );
   }
 
-  // ── Populate helpers ─────────────────────────────────────────────────────
+  const selected = (id) => parseInt($(id).value) || null;
 
-  function buildSuraDropdown() {
-    const sel = document.getElementById('r-sura-ar');
-    if (!sel) return;
-    const cur = sel.value;
-    sel.innerHTML = '<option value="" disabled>اختر السورة...</option>';
-    getSuras().forEach(({ no, name }) => {
-      const opt = document.createElement('option');
-      opt.value = no;
-      opt.textContent = `${no}. ${name}`;
-      sel.appendChild(opt);
-    });
-    if (cur) sel.value = cur;
-  }
+  $('r-sura-ar').addEventListener('change', () =>
+    fillLocation({ sura: selected('r-sura-ar') }),
+  );
 
-  function buildPageDropdown(suraNo) {
-    const sel = document.getElementById('r-page');
-    if (!sel) return;
-    const cur = sel.value;
-    sel.innerHTML = '<option value="" disabled>اختر الصفحة...</option>';
-
-    const pages = suraNo
-      ? getPagesForSura(suraNo)
-      : Array.from({ length: 604 }, (_, i) => i + 1);
-
-    pages.forEach((p) => {
-      const opt = document.createElement('option');
-      opt.value = p;
-      opt.textContent = `صفحة ${p}`;
-      sel.appendChild(opt);
-    });
-    if (cur && [...sel.options].some((o) => o.value === String(cur)))
-      sel.value = cur;
-  }
-
-  async function buildAyahDropdown(suraNo, pageNo) {
-    const sel = document.getElementById('r-aya');
-    if (!sel) return;
-    sel.innerHTML = '<option value="" disabled>اختر الآية...</option>';
-    if (!suraNo || !pageNo) return;
-
-    let ayahs = await getAyahsForSuraOnPage(suraNo, pageNo);
-
-    // Fallback: if the chunk had none for this sura (shouldn't happen), use full count
-    if (ayahs.length === 0) {
-      const count = getAyahCountForSura(suraNo);
-      ayahs = Array.from({ length: count }, (_, i) => i + 1);
-    }
-
-    ayahs.forEach((n) => {
-      const opt = document.createElement('option');
-      opt.value = n;
-      opt.textContent = `آية ${n}`;
-      sel.appendChild(opt);
-    });
-  }
-
-  // ── Cross-link change events ─────────────────────────────────────────────
-
-  // SURA changes → update page list, set first page, update ayahs
-  document
-    .getElementById('r-sura-ar')
-    .addEventListener('change', async function () {
-      const suraNo = parseInt(this.value);
-      clearFieldError('r-sura-ar');
-
-      const firstPage = getFirstPageOfSura(suraNo);
-      buildPageDropdown(suraNo);
-      if (firstPage) document.getElementById('r-page').value = firstPage;
-      clearFieldError('r-page');
-
-      const pg = parseInt(document.getElementById('r-page').value);
-      await buildAyahDropdown(suraNo, pg);
-      const firstAyah = await getFirstAyahOfSuraOnPage(suraNo, pg);
-      if (firstAyah) document.getElementById('r-aya').value = firstAyah;
-      clearFieldError('r-aya');
-    });
-
-  // PAGE changes → keep sura if it's on this page, else switch to first sura of page
-  document
-    .getElementById('r-page')
-    .addEventListener('change', async function () {
-      const pageNo = parseInt(this.value);
-      clearFieldError('r-page');
-
-      const curSura = parseInt(document.getElementById('r-sura-ar').value);
-      const surasOnPage = getSurasOnPage(pageNo);
-
-      let targetSura = curSura;
-      if (!surasOnPage.includes(curSura)) {
-        targetSura = surasOnPage[0] || curSura;
-        if (targetSura) {
-          document.getElementById('r-sura-ar').value = targetSura;
-          clearFieldError('r-sura-ar');
-        }
-      }
-
-      await buildAyahDropdown(targetSura, pageNo);
-      const firstAyah = await getFirstAyahOfSuraOnPage(targetSura, pageNo);
-      if (firstAyah) document.getElementById('r-aya').value = firstAyah;
-      clearFieldError('r-aya');
-    });
-
-  // AYA changes → just clear error
-  document.getElementById('r-aya').addEventListener('change', function () {
-    clearFieldError('r-aya');
+  // Keep the sura if it is on the chosen page, else take the page's first one
+  $('r-page').addEventListener('change', () => {
+    const page = selected('r-page');
+    const suras = index.page_to_suras[page];
+    const sura = selected('r-sura-ar');
+    fillLocation({ sura: suras.includes(sura) ? sura : suras[0], page });
   });
 
-  // ── Pre-fill from state ──────────────────────────────────────────────────
+  $('r-aya').addEventListener('change', () => clearFieldError('r-aya'));
 
-  window.prefillReportModal = async function () {
-    if (!_ready) {
-      setTimeout(window.prefillReportModal, 300);
-      return;
-    }
-
+  /** Load the index of the riwaya chosen in the form, then fill the lists */
+  async function useRiwaya(getLocation) {
+    const riwaya = $('r-riwaya').value;
     try {
-      const s = typeof state !== 'undefined' ? state : null;
-      const ayah = s?.currentAyah || null;
-
-      const suraNo =
-        ayah?.sura_no ?? parseInt(localStorage.getItem('currentSura')) ?? null;
-      const ayaNo =
-        ayah?.aya_no ?? parseInt(localStorage.getItem('currentAyah')) ?? null;
-      // ayah.page is stored as zero-padded string ("001") after lazy migration
-      const pageNo = ayah?.page
-        ? parseInt(ayah.page)
-        : (parseInt(localStorage.getItem('currentPage')) ?? null);
-
-      if (!suraNo) return;
-
-      // 0. Riwaya
-      const riwaya = s?.currentRiwaya || localStorage.getItem('riwaya') || null;
-      if (riwaya) {
-        document.getElementById('r-riwaya').value = riwaya;
-        clearFieldError('r-riwaya');
-      }
-
-      // 1. Sura
-      document.getElementById('r-sura-ar').value = suraNo;
-      clearFieldError('r-sura-ar');
-
-      // 2. Page dropdown for this sura, then set page
-      buildPageDropdown(suraNo);
-      const targetPage = pageNo || getFirstPageOfSura(suraNo);
-      if (targetPage) {
-        document.getElementById('r-page').value = targetPage;
-        clearFieldError('r-page');
-      }
-
-      // 3. Ayah dropdown, then set ayah
-      const pg = targetPage || getFirstPageOfSura(suraNo);
-      await buildAyahDropdown(suraNo, pg);
-      if (ayaNo) {
-        document.getElementById('r-aya').value = ayaNo;
-        clearFieldError('r-aya');
-      }
-    } catch (e) {
-      // Silently fail — user can select manually
+      const loaded = await loadQuranIndex(riwaya);
+      if ($('r-riwaya').value !== riwaya) return; // changed again meanwhile
+      index = loaded;
+      fillLocation(getLocation());
+    } catch (err) {
+      console.error('Report form: failed to load index', err);
+      showToast('تعذّر تحميل قائمة السور. تحقّق من اتصالك بالإنترنت.');
     }
+  }
+
+  $('r-riwaya').addEventListener('change', () =>
+    useRiwaya(() => ({
+      sura: selected('r-sura-ar'),
+      page: selected('r-page'),
+      aya: selected('r-aya'),
+    })),
+  );
+
+  // ── Pre-fill with the current position ───────────────────────────────────
+
+  window.prefillReportModal = function () {
+    const ayah = state.currentAyah;
+    $('r-riwaya').value = state.currentRiwaya;
+    clearFieldError('r-riwaya');
+    return useRiwaya(() =>
+      ayah ? { sura: ayah.sura_no, page: ayah.page, aya: ayah.aya_no } : {},
+    );
   };
 
   // ── Inline Validation ────────────────────────────────────────────────────
@@ -308,21 +200,19 @@
     if (el) el.addEventListener('change', () => validateField(id));
   });
 
+  function resetForm() {
+    $('reportForm').reset();
+    fillLocation();
+    Object.keys(FIELD_ERRORS).forEach((id) => clearFieldError(id));
+  }
+
   // Reset on modal close
-  document
-    .getElementById('reportModal')
-    .addEventListener('hidden.bs.modal', () => {
-      document.getElementById('reportForm').reset();
-      Object.keys(FIELD_ERRORS).forEach((id) => clearFieldError(id));
-      const status = document.getElementById('r-status');
-      status.style.display = 'none';
-      status.className = 'report-status';
-      if (_ready) {
-        buildPageDropdown();
-        document.getElementById('r-aya').innerHTML =
-          '<option value="" disabled selected>اختر الآية...</option>';
-      }
-    });
+  $('reportModal').addEventListener('hidden.bs.modal', () => {
+    resetForm();
+    const status = $('r-status');
+    status.style.display = 'none';
+    status.className = 'report-status';
+  });
 
   // ── Form submission ──────────────────────────────────────────────────────
 
@@ -365,8 +255,7 @@
         // Resolve sura_name_ar from index (no quranData scan needed)
         const suraNo = parseInt(document.getElementById('r-sura-ar').value);
         const suraAr =
-          state.quranIndex?.sura_info?.[String(suraNo)]?.name_ar ||
-          String(suraNo);
+          index?.sura_info?.[suraNo]?.name_ar?.trim() || String(suraNo);
 
         const payload = {
           email: document.getElementById('r-email').value.trim(),
@@ -411,9 +300,13 @@
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify(payload),
+        }).catch(() => {
+          throw new Error('تعذّر الاتصال بالخادم. تحقّق من اتصالك بالإنترنت.');
         });
 
-        const result = await response.json();
+        const result = await response.json().catch(() => {
+          throw new Error('أعاد الخادم رداً غير متوقع. يرجى المحاولة لاحقاً.');
+        });
 
         if (result.status === 'success') {
           const count = filesArray.length;
@@ -423,6 +316,7 @@
               ? `تم إرسال التقرير بنجاح مع ${count} مرفق! شكراً لك.`
               : 'تم إرسال التقرير بنجاح! شكراً لك على مساهمتك.';
           status.style.display = 'block';
+          resetForm(); // a second click must not send the same report again
         } else {
           throw new Error(result.message || 'أعاد الخادم خطأً غير متوقع.');
         }

@@ -1,5 +1,8 @@
 // ─── Constants ────────────────────────────────────────────────────────────────
 const TOTAL_PAGES = 604;
+const TOTAL_SURAS = 114;
+const TOTAL_JUZ = 30;
+const MAX_FAILED_AYAHS = 3; // give up after this many unplayable ayahs in a row
 const SURAH_NO_BASMALA = 9; // Surah At-Tawbah has no Basmala
 const WARSH_MODAL_KEY = 'warshModalSeen';
 const WARSH_TIMER_MS = 5000;
@@ -41,193 +44,78 @@ const RIWAYA_CONFIG = {
 
 // ─── State ────────────────────────────────────────────────────────────────────
 const state = {
-  // ── Lazy-load caches ──────────────────────────────────────────────────────
-  /** quranIndex: loaded once — contains sura_to_page, juz_to_page, sura_info, etc. */
+  /** Index of the active riwaya: page/juz maps and per-sura info */
   quranIndex: null,
-  /** pageCache: Map<pageNum, ayah[]> — loaded on demand, kept in memory */
-  pageCache: new Map(),
-  /** audioSurahCache: Map<"reciter/surah", {base, ayahs}> — loaded on demand */
-  audioSurahCache: new Map(),
-
-  // ── Legacy / compatibility fields (kept for all existing function signatures) ──
-  /**
-   * quranData is now a *view* of the currently loaded pages rather than the
-   * entire Quran. It is rebuilt whenever a page is loaded.
-   * Functions that do a full scan (populateSurahSelector, navigation that
-   * searches quranData) now use the index + per-page cache instead.
-   */
-  quranData: [],
+  /** "riwaya/reciter/sura" → whether offline audio files exist */
   localAudioCache: {},
-  useLocalAudio: true,
+
+  currentRiwaya: 'warsh',
   currentPage: 1,
   currentSura: 1,
   currentJuz: 1,
   currentAyah: null,
-  currentRiwaya: 'warsh',
-  selectedReciter: '',
+  /** "riwaya/page" currently in the DOM */
+  renderedPage: null,
+
   audioPlayer: null,
+  /** [{sura_no, aya_no}] — page chunks are only fetched as playback gets there */
   playQueue: [],
   currentPlayIndex: 0,
-  repeatCount: 1,
   currentRepeatCount: 0,
   currentPlayModeRepeatCount: 0,
+  /** Candidate URLs for the current ayah, tried in order */
+  audioSources: [],
+  audioSourceIndex: 0,
+  failedAyahsInARow: 0,
+  /** True from the moment playback is requested, including while loading */
   isPlaying: false,
-  isSwitchingRiwaya: false,
+  isLoadingAudio: false,
 };
+
+/** Incremented whenever playback starts or stops, so stale async work can bail out */
+let _playToken = 0;
+
+/** Navigation in progress: {sura_no, aya_no, play}. The latest one wins. */
+let _nav = null;
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
 function getEl(id) {
   return document.getElementById(id);
 }
+
+// localStorage throws when the browser blocks site data; settings then simply
+// don't persist.
 function saveSetting(key, value) {
-  localStorage.setItem(key, value);
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* not persisted */
+  }
 }
+function readSetting(key, fallback = null) {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function applyFontSize(size) {
   getEl('quran-text').style.fontSize = size + 'px';
 }
 
-/**
- * Filter currently-cached quranData for ayahs that appear on a given page.
- * For the active page this is always populated; adjacent pages may not be.
- */
-function getAyahsOnPage(pageNum) {
-  const cached = state.pageCache.get(pageNum);
-  return (
-    cached ||
-    state.quranData.filter((item) => {
-      const pages = item.page.split('-');
-      return pages.some((p) => parseInt(p.trim()) === pageNum);
-    })
-  );
+function pad3(n) {
+  return String(n).padStart(3, '0');
 }
 
-function setActiveAyahElement(element) {
-  document
-    .querySelectorAll('.ayah.active')
-    .forEach((el) => el.classList.remove('active'));
-  if (element) {
-    element.classList.add('active');
-    element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+function shuffle(items) {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
   }
-}
-
-function activateAyahInDOM(suraNo, ayahNo) {
-  const el = document.querySelector(
-    `[data-sura="${suraNo}"][data-ayah="${ayahNo}"]`,
-  );
-  setActiveAyahElement(el);
-  return el;
-}
-
-function buildAudioPath(reciter, suraNo, ayahNo) {
-  const cfg = RIWAYA_CONFIG[state.currentRiwaya];
-  const audioDir = cfg ? cfg.audioDir : state.currentRiwaya;
-  return `assets/audio_local/${audioDir}/${reciter}/${String(suraNo).padStart(3, '0')}/${String(ayahNo).padStart(3, '0')}.mp3`;
-}
-
-/**
- * Look up a fallback online URL from the lazily-loaded audio surah cache.
- * Fetches the surah chunk for the required reciter+surah on first access.
- */
-async function getFallbackAudioUrl(reciter, suraNo, ayahNo) {
-  const suraKey = String(suraNo).padStart(3, '0');
-  const ayahKey = String(ayahNo).padStart(3, '0');
-  const cacheKey = `${reciter}/${suraKey}`;
-
-  if (!state.audioSurahCache.has(cacheKey)) {
-    await loadAudioSurahChunk(reciter, suraNo);
-  }
-
-  const chunk = state.audioSurahCache.get(cacheKey);
-  if (!chunk) return null;
-
-  const entries = chunk.ayahs?.[ayahKey];
-  if (!entries?.length) return null;
-
-  // Unified [account, token] structure for all CDNs.
-  // Pick a random entry for load balancing across redundant accounts.
-  const [acc, tok] = entries[Math.floor(Math.random() * entries.length)];
-
-  // Cloudinary  (pre_v present):
-  //   base + acc + "/" + pre_v + "/" + tok + "/" + path + ayahKey + ".mp3"
-  if (chunk.pre_v) {
-    return `${chunk.base}${acc}/${chunk.pre_v}/${tok}/${chunk.path}${ayahKey}.mp3`;
-  }
-
-  // ImageKit / generic  (no pre_v):
-  //   base + acc + "/" + path + tok         (tok = "001.mp3")
-  return `${chunk.base}${acc}/${chunk.path}${tok}`;
-}
-
-/**
- * Fetch a single per-surah audio chunk for one reciter and cache it.
- * Multiple callers may race here — the Promise is stored so they all await
- * the same fetch.
- */
-const _audioChunkFetchPromises = new Map();
-
-async function loadAudioSurahChunk(reciter, suraNo) {
-  const suraKey = String(suraNo).padStart(3, '0');
-  const cacheKey = `${reciter}/${suraKey}`;
-
-  if (state.audioSurahCache.has(cacheKey)) return; // already loaded
-
-  if (_audioChunkFetchPromises.has(cacheKey)) {
-    return _audioChunkFetchPromises.get(cacheKey); // already in flight
-  }
-
-  const cfg = RIWAYA_CONFIG[state.currentRiwaya];
-  if (!cfg) return;
-
-  const url = `${cfg.audioLazyDir}/${reciter}/${suraKey}.json`;
-  const promise = fetch(url)
-    .then((r) => {
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    })
-    .then((data) => {
-      state.audioSurahCache.set(cacheKey, data);
-    })
-    .catch((err) => {
-      console.warn(`Audio chunk not found: ${url}`, err);
-      state.audioSurahCache.set(cacheKey, null); // mark as attempted
-    })
-    .finally(() => {
-      _audioChunkFetchPromises.delete(cacheKey);
-    });
-
-  _audioChunkFetchPromises.set(cacheKey, promise);
-  return promise;
-}
-
-/**
- * Prefetch audio chunks for adjacent surahs in the background so they're
- * ready before the user navigates there. Called after a surah is selected.
- */
-function prefetchAdjacentAudioChunks(reciter, suraNo) {
-  if (!reciter) return;
-  [suraNo - 1, suraNo + 1].forEach((s) => {
-    if (s >= 1 && s <= 114) {
-      loadAudioSurahChunk(reciter, s).catch(() => {});
-    }
-  });
-}
-
-async function checkLocalAudioAvailable(reciter, suraNo) {
-  const cacheKey = `${reciter}/${suraNo}`;
-  if (cacheKey in state.localAudioCache) return state.localAudioCache[cacheKey];
-
-  const testPath = buildAudioPath(reciter, suraNo, 1);
-  try {
-    const res = await fetch(testPath, { method: 'HEAD' });
-    const contentType = res.headers.get('Content-Type') || '';
-    const isAudio = res.ok && contentType.includes('audio');
-    state.localAudioCache[cacheKey] = isAudio;
-  } catch {
-    state.localAudioCache[cacheKey] = false;
-  }
-  return state.localAudioCache[cacheKey];
+  return out;
 }
 
 function showToast(message) {
@@ -243,7 +131,7 @@ function showToast(message) {
   const toast = document.createElement('div');
   toast.textContent = message;
   toast.style.cssText =
-    'background:#5d4037;color:#fff;padding:12px 24px;border-radius:8px;font-family:Amiri,Arial,sans-serif;font-size:16px;box-shadow:0 4px 12px rgba(0,0,0,0.25);opacity:0;transition:opacity 0.3s;';
+    'background:#5d4037;color:#fff;padding:12px 24px;border-radius:8px;font-family:var(--font-ui);font-size:16px;box-shadow:0 4px 12px rgba(0,0,0,0.25);opacity:0;transition:opacity 0.3s;';
   container.appendChild(toast);
 
   requestAnimationFrame(() => {
@@ -258,592 +146,595 @@ function showToast(message) {
   }, 3000);
 }
 
+// ─── Data Loading ─────────────────────────────────────────────────────────────
+
+/** URL → Promise<data>. Failures are evicted so that they can be retried. */
+const _jsonCache = new Map();
+
+function fetchJSON(url, transform = (data) => data) {
+  if (!_jsonCache.has(url)) {
+    const promise = fetch(url)
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}: ${url}`);
+        return r.json();
+      })
+      .then(transform);
+    promise.catch(() => _jsonCache.delete(url));
+    _jsonCache.set(url, promise);
+  }
+  return _jsonCache.get(url);
+}
+
+function loadQuranIndex(riwaya = state.currentRiwaya) {
+  return fetchJSON(`${RIWAYA_CONFIG[riwaya].textPagesDir}/index.json`);
+}
+
+/** Ayahs of one page. `page` is re-injected because the file name carries it. */
+function loadPageChunk(pageNum, riwaya = state.currentRiwaya) {
+  const url = `${RIWAYA_CONFIG[riwaya].textPagesDir}/${pad3(pageNum)}.json`;
+  return fetchJSON(url, (ayahs) =>
+    ayahs.map((ayah) => ({ ...ayah, page: pageNum })),
+  );
+}
+
+function loadAudioChunk(reciter, suraNo) {
+  const { audioLazyDir } = RIWAYA_CONFIG[state.currentRiwaya];
+  return fetchJSON(`${audioLazyDir}/${reciter}/${pad3(suraNo)}.json`);
+}
+
+function prefetchAdjacentPages(pageNum) {
+  [pageNum - 1, pageNum + 1].forEach((p) => {
+    if (p >= 1 && p <= TOTAL_PAGES) loadPageChunk(p).catch(() => {});
+  });
+}
+
+// ─── Index lookups ────────────────────────────────────────────────────────────
+
+function getAyahCount(suraNo, index = state.quranIndex) {
+  return index?.sura_info?.[suraNo]?.ayah_count || 0;
+}
+
+/** Position (1-based) of the last entry of `starts` at or before the ayah. */
+function findSection(starts, { sura_no, aya_no }) {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const [s, a] = starts[mid];
+    if (s < sura_no || (s === sura_no && a <= aya_no)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo + 1;
+}
+
+function getPageOfAyah(ref, index = state.quranIndex) {
+  return findSection(index.page_start, ref);
+}
+
+/** First ayah of a page or juz, given `page_start` / `juz_start` */
+function firstAyahOf(starts, number) {
+  const [sura_no, aya_no] = starts[number - 1];
+  return { sura_no, aya_no };
+}
+
+function nextAyahRef({ sura_no, aya_no }) {
+  if (aya_no < getAyahCount(sura_no)) return { sura_no, aya_no: aya_no + 1 };
+  return sura_no < TOTAL_SURAS ? { sura_no: sura_no + 1, aya_no: 1 } : null;
+}
+
+function prevAyahRef({ sura_no, aya_no }) {
+  if (aya_no > 1) return { sura_no, aya_no: aya_no - 1 };
+  return sura_no > 1
+    ? { sura_no: sura_no - 1, aya_no: getAyahCount(sura_no - 1) }
+    : null;
+}
+
+function isSameAyah(a, b) {
+  return !!a && !!b && a.sura_no === b.sura_no && a.aya_no === b.aya_no;
+}
+
 // ─── Initialisation ───────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const savedRiwaya = localStorage.getItem('riwaya') || 'warsh';
-  state.currentRiwaya = savedRiwaya;
-  const riwayaSelect = getEl('riwaya-select');
-  if (riwayaSelect) riwayaSelect.value = savedRiwaya;
+  const savedRiwaya = readSetting('riwaya');
+  if (Object.keys(RIWAYA_CONFIG).includes(savedRiwaya))
+    state.currentRiwaya = savedRiwaya;
+  getEl('riwaya-select').value = state.currentRiwaya;
 
-  // Load lightweight index first (tiny file — sura/juz → page map)
-  await loadQuranIndex();
-
-  // Populate static selectors from index (no full data needed)
-  initializeSelectors();
+  // Wire everything up first so the app stays usable if loading fails
   initializeAudioPlayer();
   loadSettings();
   applyRiwayaFont();
   populateReciterOptions();
-
-  const startPage = parseInt(localStorage.getItem('currentPage')) || 1;
-  const savedSura = parseInt(localStorage.getItem('currentSura')) || 1;
-  const savedAyah = parseInt(localStorage.getItem('currentAyah')) || null;
-
-  // Load + render only the starting page
-  await displayPage(startPage, true);
-
   initializeEventListeners();
-  initializeBottomControls();
+  initializeMediaSession();
+  syncBottomSpeedLabel();
+  updateNavButtonStates();
 
-  if (savedSura && savedAyah) {
-    setTimeout(() => restoreSavedAyah(savedSura, savedAyah), 200);
-  } else {
-    setTimeout(async () => {
-      const firstAyah = await getAyahBySuraAndAya(savedSura, 1);
-      if (firstAyah) {
-        state.currentAyah = firstAyah;
-        state.currentSura = firstAyah.sura_no;
-        populateAyahSelectorFromIndex(firstAyah.sura_no);
-        getEl('ayah-select').value = 1;
-        updatePageInfo(firstAyah);
-        activateAyahInDOM(firstAyah.sura_no, 1);
-        updateNavButtonStates();
-      }
-    }, 200);
-  }
+  await openSavedPosition();
 });
 
-// ─── Data Loading — Lazy ──────────────────────────────────────────────────────
-
-/**
- * Load the lightweight index once. Contains:
- *   sura_to_page, juz_to_page, page_to_suras, page_to_juz, sura_info
- */
-async function loadQuranIndex() {
+async function openSavedPosition() {
+  const nav = (_nav = { sura_no: 1, aya_no: 1, play: false });
   try {
-    const cfg = RIWAYA_CONFIG[state.currentRiwaya];
-    const url = `${cfg.textPagesDir}/index.json`;
-    const res = await fetch(url);
-    state.quranIndex = await res.json();
+    const index = await loadQuranIndex();
+    if (_nav !== nav) return;
+    state.quranIndex = index;
+    initializeSelectors();
+
+    const sura = parseInt(readSetting('currentSura'));
+    const sura_no = sura >= 1 && sura <= TOTAL_SURAS ? sura : 1;
+    const aya = parseInt(readSetting('currentAyah'));
+    const aya_no = aya >= 1 && aya <= getAyahCount(sura_no) ? aya : 1;
+
+    const pageData = await loadPageChunk(getPageOfAyah({ sura_no, aya_no }));
+    if (_nav !== nav) return;
+    _nav = null;
+    showAyah(findAyah(pageData, { sura_no, aya_no }), pageData);
   } catch (err) {
-    console.error('Error loading Quran index:', err);
-    showToast('خطأ في تحميل فهرس القرآن الكريم');
+    if (_nav !== nav) return;
+    _nav = null;
+    console.error('Failed to load the Quran text:', err);
+    showLoadError();
   }
 }
 
-/**
- * Fetch a single page chunk and cache it. Returns the ayah array.
- * Deduplicates concurrent fetches for the same page.
- */
-const _pageChunkFetchPromises = new Map();
-
-async function loadPageChunk(pageNum) {
-  if (state.pageCache.has(pageNum)) return state.pageCache.get(pageNum);
-  if (_pageChunkFetchPromises.has(pageNum))
-    return _pageChunkFetchPromises.get(pageNum);
-
-  const cfg = RIWAYA_CONFIG[state.currentRiwaya];
-  const url = `${cfg.textPagesDir}/${String(pageNum).padStart(3, '0')}.json`;
-
-  const promise = fetch(url)
-    .then((r) => {
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    })
-    .then((ayahs) => {
-      // Re-inject fields stripped by split_quran_text.py to save file size:
-      // page = filename IS the page; id = sura_no*1000+aya_no (unique for all 6236 ayahs)
-      const pageStr = String(pageNum);
-      ayahs.forEach((a) => {
-        a.page = pageStr;
-        a.id = a.sura_no * 1000 + a.aya_no;
-      });
-      state.pageCache.set(pageNum, ayahs);
-      return ayahs;
-    })
-    .catch((err) => {
-      console.error(`Failed to load page ${pageNum}:`, err);
-      return [];
-    })
-    .finally(() => {
-      _pageChunkFetchPromises.delete(pageNum);
-    });
-
-  _pageChunkFetchPromises.set(pageNum, promise);
-  return promise;
-}
-
-/**
- * Prefetch adjacent pages in the background so navigation feels instant.
- */
-function prefetchAdjacentPages(pageNum) {
-  [pageNum - 1, pageNum + 1].forEach((p) => {
-    if (p >= 1 && p <= TOTAL_PAGES && !state.pageCache.has(p)) {
-      loadPageChunk(p).catch(() => {});
-    }
-  });
-}
-
-/**
- * Fetch a specific ayah by sura+aya. Loads the page chunk if needed.
- * Uses the index to know which page to fetch.
- */
-async function getAyahBySuraAndAya(suraNo, ayaNo) {
-  // First check already-loaded pages in quranData
-  const fromLoaded = state.quranData.find(
-    (i) => i.sura_no === suraNo && i.aya_no === ayaNo,
-  );
-  if (fromLoaded) return fromLoaded;
-
-  // Use index to find the right page
-  const pageNum = state.quranIndex?.sura_to_page?.[String(suraNo)];
-  if (!pageNum) return null;
-
-  const ayahs = await loadPageChunk(pageNum);
-  return ayahs.find((i) => i.sura_no === suraNo && i.aya_no === ayaNo) || null;
-}
-
-/**
- * Drop ALL cached page/audio data (called on riwaya switch).
- */
-function clearDataCaches() {
-  state.quranIndex = null;
-  state.pageCache.clear();
-  state.audioSurahCache.clear();
-  state.quranData = [];
-  state.localAudioCache = {};
-  _pageChunkFetchPromises.clear();
-  _audioChunkFetchPromises.clear();
-}
-
-// ─── Legacy compatibility: loadQuranData & loadAudioUrlsData ─────────────────
-// These are no-ops now — data is loaded lazily.  Kept so that any future
-// callers of switchRiwaya() don't break.
-
-async function loadQuranData() {
-  /* no-op — lazy loading via loadPageChunk */
-}
-async function loadAudioUrlsData() {
-  /* no-op — lazy loading via loadAudioSurahChunk */
+function showLoadError() {
+  const box = document.createElement('div');
+  box.className = 'load-error';
+  box.textContent = 'تعذّر تحميل المصحف. تحقّق من اتصالك بالإنترنت.';
+  const retry = document.createElement('button');
+  retry.className = 'btn-custom';
+  retry.textContent = 'إعادة المحاولة';
+  retry.addEventListener('click', openSavedPosition);
+  box.appendChild(retry);
+  getEl('quran-text').replaceChildren(box);
+  state.renderedPage = null;
 }
 
 // ─── Riwaya ──────────────────────────────────────────────────────────────────
 
 function cycleRiwaya() {
   const riwayas = Object.keys(RIWAYA_CONFIG);
-  const nextRiwaya =
-    riwayas[(riwayas.indexOf(state.currentRiwaya) + 1) % riwayas.length];
-  const riwayaSelect = getEl('riwaya-select');
-  if (riwayaSelect) riwayaSelect.value = nextRiwaya;
-  switchRiwaya(nextRiwaya);
+  switchRiwaya(
+    riwayas[(riwayas.indexOf(state.currentRiwaya) + 1) % riwayas.length],
+  );
 }
 
 function applyRiwayaFont() {
   const cfg = RIWAYA_CONFIG[state.currentRiwaya];
-  if (!cfg) return;
-  const quranTextEl = getEl('quran-text');
-  if (quranTextEl) quranTextEl.style.fontFamily = `'${cfg.font}', serif`;
-
-  const badge = getEl('riwaya-badge');
-  if (badge) badge.textContent = state.currentRiwaya === 'hafs' ? 'حفص' : 'ورش';
+  getEl('quran-text').style.fontFamily = `'${cfg.font}', serif`;
+  getEl('riwaya-badge').textContent =
+    state.currentRiwaya === 'hafs' ? 'حفص' : 'ورش';
 }
 
 function populateReciterOptions() {
   const reciterSelect = getEl('reciter-select');
-  if (!reciterSelect) return;
+  const { reciters } = RIWAYA_CONFIG[state.currentRiwaya];
+  reciterSelect.replaceChildren(
+    new Option('اختر القارئ', ''),
+    ...Object.entries(reciters).map(([value, label]) => new Option(label, value)),
+  );
 
-  reciterSelect.innerHTML = '<option value="">اختر القارئ</option>';
-  const cfg = RIWAYA_CONFIG[state.currentRiwaya];
-  if (!cfg) return;
-
-  Object.entries(cfg.reciters).forEach(([value, label]) => {
-    const opt = document.createElement('option');
-    opt.value = value;
-    opt.textContent = label;
-    reciterSelect.appendChild(opt);
-  });
-
-  const saved = localStorage.getItem('reciter') || '';
-  reciterSelect.value = cfg.reciters[saved]
-    ? saved
-    : Object.keys(cfg.reciters)[0];
-  state.selectedReciter = reciterSelect.value;
+  const saved = readSetting('reciter', '');
+  reciterSelect.value = reciters[saved] ? saved : Object.keys(reciters)[0];
 }
 
+/**
+ * Everything is loaded before any state changes, so a failed or superseded
+ * switch leaves the current riwaya fully intact.
+ */
 async function switchRiwaya(newRiwaya) {
-  if (newRiwaya === state.currentRiwaya) return;
+  if (newRiwaya === state.currentRiwaya && state.quranIndex) return;
 
-  const preservedSura = state.currentSura || 1;
   stopAudio();
-
-  state.currentRiwaya = newRiwaya;
-  saveSetting('riwaya', newRiwaya);
-
-  clearDataCaches();
+  const target = {
+    sura_no: (_nav || state.currentAyah)?.sura_no || 1,
+    aya_no: 1,
+  };
+  const nav = (_nav = { ...target, play: false });
   showToast('تحويل الرواية...');
 
-  await loadQuranIndex();
-  applyRiwayaFont();
-  populateReciterOptions();
+  try {
+    const index = await loadQuranIndex(newRiwaya);
+    const pageData = await loadPageChunk(
+      getPageOfAyah(target, index),
+      newRiwaya,
+    );
+    if (_nav !== nav) return;
+    _nav = null;
 
-  state.isSwitchingRiwaya = true;
-  populateSurahSelector();
-  populateJuzSelector();
-  populatePageSelector();
-  state.isSwitchingRiwaya = false;
-
-  state.currentPage = 1;
-  state.currentSura = preservedSura;
-  state.currentJuz = 1;
-  state.currentAyah = null;
-
-  const targetPage =
-    parseInt(state.quranIndex?.sura_to_page?.[String(preservedSura)]) || 1;
-
-  await displayPage(targetPage, true);
-  getEl('surah-select').value = preservedSura;
-  saveSetting('currentSura', preservedSura);
-
-  setTimeout(async () => {
-    const firstAyah = await getAyahBySuraAndAya(preservedSura, 1);
-    if (firstAyah) {
-      state.currentAyah = firstAyah;
-      populateAyahSelectorFromIndex(preservedSura);
-      getEl('ayah-select').value = 1;
-      updatePageInfo(firstAyah);
-      activateAyahInDOM(preservedSura, 1);
-      updateNavButtonStates();
-    }
-  }, 200);
-
-  if (newRiwaya === 'warsh') showWarshModal();
+    state.currentRiwaya = newRiwaya;
+    state.quranIndex = index;
+    saveSetting('riwaya', newRiwaya);
+    applyRiwayaFont();
+    populateReciterOptions();
+    initializeSelectors();
+    showAyah(findAyah(pageData, target), pageData);
+    if (newRiwaya === 'warsh') showWarshModal();
+  } catch (err) {
+    if (_nav !== nav) return;
+    _nav = null;
+    console.error('Failed to switch riwaya:', err);
+    showToast('تعذّر تحميل الرواية. تحقّق من اتصالك بالإنترنت.');
+    getEl('riwaya-select').value = state.currentRiwaya;
+  }
 }
 
 // ─── Selectors ────────────────────────────────────────────────────────────────
 
 function initializeSelectors() {
-  populateSurahSelector();
-  populateJuzSelector();
-  populatePageSelector();
+  getEl('surah-select').replaceChildren(
+    ...Object.entries(state.quranIndex.sura_info).map(
+      ([no, info]) => new Option(`${no}. ${info.name_ar}`, no),
+    ),
+  );
+  fillNumberedOptions(getEl('juz-select'), TOTAL_JUZ, 'الجزء');
+  fillNumberedOptions(getEl('page-select'), TOTAL_PAGES, 'صفحة');
+  populateAyahSelector(state.currentSura);
 }
 
-/** Build surah selector from the index (no page chunks needed). */
-function populateSurahSelector() {
-  const surahSelect = getEl('surah-select');
-  surahSelect.innerHTML = '';
-
-  const suraInfo = state.quranIndex?.sura_info || {};
-  Object.entries(suraInfo).forEach(([suraNo, info]) => {
-    const option = document.createElement('option');
-    option.value = suraNo;
-    option.textContent = `${suraNo}. ${info.name_ar}`;
-    surahSelect.appendChild(option);
-  });
-
-  const savedSurah = localStorage.getItem('currentSura') || '1';
-  surahSelect.value = savedSurah;
-  state.currentSura = parseInt(savedSurah);
+function fillNumberedOptions(select, count, label) {
+  select.replaceChildren(
+    ...Array.from({ length: count }, (_, i) => new Option(`${label} ${i + 1}`, i + 1)),
+  );
 }
 
-function populateJuzSelector() {
-  const juzSelect = getEl('juz-select');
-  juzSelect.innerHTML = '';
-
-  for (let i = 1; i <= 30; i++) {
-    const option = document.createElement('option');
-    option.value = i;
-    option.textContent = `الجزء ${i}`;
-    juzSelect.appendChild(option);
-  }
-
-  const savedJuz = localStorage.getItem('currentJuz') || '1';
-  juzSelect.value = savedJuz;
-}
-
-function populatePageSelector() {
-  const pageSelect = getEl('page-select');
-  pageSelect.innerHTML = '';
-
-  for (let i = 1; i <= TOTAL_PAGES; i++) {
-    const option = document.createElement('option');
-    option.value = i;
-    option.textContent = `صفحة ${i}`;
-    pageSelect.appendChild(option);
-  }
-
-  const savedPage = localStorage.getItem('currentPage') || '1';
-  pageSelect.value = savedPage;
-}
-
-/**
- * Populate the ayah dropdown using the index (no chunk fetch needed).
- * Falls back to scanning quranData if the index has no count for this sura.
- */
-function populateAyahSelectorFromIndex(suraNo) {
-  const ayahSelect = getEl('ayah-select');
-  ayahSelect.innerHTML = '<option value="">اختر الآية</option>';
-
-  const suraInfo = state.quranIndex?.sura_info?.[String(suraNo)];
-  const count = suraInfo?.ayah_count || 0;
-
-  if (count > 0) {
-    for (let i = 1; i <= count; i++) {
-      const option = document.createElement('option');
-      option.value = i;
-      option.textContent = `آية ${i}`;
-      ayahSelect.appendChild(option);
-    }
-  } else {
-    // fallback: scan currently loaded data
-    state.quranData
-      .filter((item) => item.sura_no == suraNo)
-      .forEach((ayah) => {
-        const option = document.createElement('option');
-        option.value = ayah.aya_no;
-        option.textContent = `آية ${ayah.aya_no}`;
-        ayahSelect.appendChild(option);
-      });
-  }
-}
-
-// Keep the old name working (used in many places)
 function populateAyahSelector(suraNo) {
-  populateAyahSelectorFromIndex(suraNo);
+  const select = getEl('ayah-select');
+  fillNumberedOptions(select, getAyahCount(suraNo), 'آية');
+  select.prepend(new Option('اختر الآية', ''));
+  select.dataset.sura = suraNo;
 }
 
-function updateSidebarSelectors() {
-  if (state.currentAyah) {
-    getEl('surah-select').value = state.currentAyah.sura_no;
-    getEl('ayah-select').value = state.currentAyah.aya_no;
-  }
+/** Make every selector reflect the state (also reverts a failed selection). */
+function syncSelectors() {
+  const ayah = state.currentAyah;
+  getEl('riwaya-select').value = state.currentRiwaya;
+  if (!ayah) return;
+
+  if (getEl('ayah-select').dataset.sura !== String(ayah.sura_no))
+    populateAyahSelector(ayah.sura_no);
+  getEl('surah-select').value = ayah.sura_no;
+  getEl('ayah-select').value = ayah.aya_no;
+  getEl('juz-select').value = state.currentJuz;
+  getEl('page-select').value = state.currentPage;
 }
 
 // ─── Page Display ─────────────────────────────────────────────────────────────
 
-/**
- * displayPage is now async — it fetches the page chunk if needed, then renders.
- */
-async function displayPage(pageNum, keepCurrentSura = false) {
-  state.currentPage = pageNum;
-  saveSetting('currentPage', pageNum);
-
-  // Fetch this page (from cache or network)
-  const pageData = await loadPageChunk(pageNum);
-
-  // Update quranData to contain at least the visible page so all legacy
-  // functions that scan state.quranData still work for the current page.
-  // We merge without duplicates.
-  const existing = new Set(state.quranData.map((a) => a.id));
-  pageData.forEach((a) => {
-    if (!existing.has(a.id)) state.quranData.push(a);
-  });
-
-  if (pageData.length === 0) return;
-
-  // Kick off background prefetch for neighbours
-  prefetchAdjacentPages(pageNum);
-
-  const quranTextDiv = getEl('quran-text');
-  quranTextDiv.innerHTML = '';
-
-  const displayedSuraHeaders = new Set();
+function renderPage(pageNum, pageData) {
+  const fragment = document.createDocumentFragment();
   let previousSuraNo = null;
-
-  const surahsStartingOnPage = new Set(
-    pageData.filter((a) => a.aya_no === 1).map((a) => a.sura_no),
-  );
 
   pageData.forEach((ayah) => {
     if (ayah.sura_no !== previousSuraNo) {
       previousSuraNo = ayah.sura_no;
 
-      if (!displayedSuraHeaders.has(ayah.sura_no)) {
-        displayedSuraHeaders.add(ayah.sura_no);
+      const header = document.createElement('div');
+      header.className = 'sura-header';
+      header.textContent = ayah.sura_name_ar;
+      fragment.appendChild(header);
 
-        const suraHeaderDiv = document.createElement('div');
-        suraHeaderDiv.className = 'sura-header';
-        suraHeaderDiv.textContent = ayah.sura_name_ar;
-        quranTextDiv.appendChild(suraHeaderDiv);
-
-        if (
-          surahsStartingOnPage.has(ayah.sura_no) &&
-          ayah.sura_no !== SURAH_NO_BASMALA &&
-          !(state.currentRiwaya === 'hafs' && ayah.sura_no === 1)
-        ) {
-          const basmalaDiv = document.createElement('div');
-          basmalaDiv.className = 'basmala';
-          basmalaDiv.textContent = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ';
-          quranTextDiv.appendChild(basmalaDiv);
-        }
+      // In Hafs the basmala is itself ayah 1 of Al-Fatiha
+      if (
+        ayah.aya_no === 1 &&
+        ayah.sura_no !== SURAH_NO_BASMALA &&
+        !(state.currentRiwaya === 'hafs' && ayah.sura_no === 1)
+      ) {
+        const basmala = document.createElement('div');
+        basmala.className = 'basmala';
+        basmala.textContent = 'بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ';
+        fragment.appendChild(basmala);
       }
     }
 
-    const ayahSpan = document.createElement('span');
-    ayahSpan.className = 'ayah';
-    ayahSpan.dataset.sura = ayah.sura_no;
-    ayahSpan.dataset.ayah = ayah.aya_no;
-    ayahSpan.dataset.id = ayah.id;
-    ayahSpan.textContent = ayah.aya_text + ' ' + ayah.aya_no_marker || '' + ' ';
-    ayahSpan.addEventListener('click', (e) =>
-      handleAyahClickWithToggle(e, ayah),
-    );
-    quranTextDiv.appendChild(ayahSpan);
+    const span = document.createElement('span');
+    span.className = 'ayah';
+    span.dataset.sura = ayah.sura_no;
+    span.dataset.ayah = ayah.aya_no;
+    span.textContent = `${ayah.aya_text} ${ayah.aya_no_marker || ''}`;
+    // The space between ayahs is what allows a line break there
+    fragment.append(span, ' ');
   });
 
-  const firstAyahOfCurrentSura = pageData.find(
-    (a) => a.sura_no === state.currentSura,
+  getEl('quran-text').replaceChildren(fragment);
+  state.currentPage = pageNum;
+  state.renderedPage = `${state.currentRiwaya}/${pageNum}`;
+  prefetchAdjacentPages(pageNum);
+}
+
+function updatePageInfo(ayah) {
+  getEl('sura-title').textContent = ayah.sura_name_ar;
+  getEl('page-info').textContent = `الجزء ${ayah.jozz} - صفحة ${ayah.page}`;
+}
+
+function highlightActiveAyah() {
+  document
+    .querySelectorAll('.ayah.active')
+    .forEach((el) => el.classList.remove('active'));
+  if (!state.currentAyah) return;
+
+  const { sura_no, aya_no } = state.currentAyah;
+  const el = document.querySelector(
+    `.ayah[data-sura="${sura_no}"][data-ayah="${aya_no}"]`,
   );
-  updatePageInfo(firstAyahOfCurrentSura || pageData[0]);
-
-  getEl('page-select').value = pageNum;
-
-  if (!keepCurrentSura) {
-    state.currentSura = pageData[0].sura_no;
-    getEl('surah-select').value = state.currentSura;
-    saveSetting('currentSura', state.currentSura);
+  if (el) {
+    el.classList.add('active');
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
-
-  state.currentJuz = pageData[0].jozz;
-  getEl('juz-select').value = state.currentJuz;
-  saveSetting('currentJuz', state.currentJuz);
-
-  populateAyahSelector(state.currentSura);
-
-  getEl('prev-page').disabled = state.currentPage === 1;
-  getEl('next-page').disabled = state.currentPage === TOTAL_PAGES;
 }
 
-function updatePageInfo(pageData) {
-  getEl('sura-title').textContent = pageData.sura_name_ar;
-  getEl('page-info').textContent =
-    `الجزء ${pageData.jozz} - صفحة ${state.currentPage}`;
+// ─── Navigation ───────────────────────────────────────────────────────────────
+
+function findAyah(pageData, ref) {
+  const ayah = pageData.find((a) => isSameAyah(a, ref));
+  if (!ayah) throw new Error(`Ayah ${ref.sura_no}:${ref.aya_no} not found`);
+  return ayah;
 }
 
-// ─── Ayah Selection ───────────────────────────────────────────────────────────
+/** Make an already-loaded ayah the current one and update the whole UI. */
+function showAyah(ayah, pageData) {
+  state.currentAyah = ayah;
+  state.currentSura = ayah.sura_no;
+  state.currentJuz = ayah.jozz;
+  if (state.renderedPage !== `${state.currentRiwaya}/${ayah.page}`)
+    renderPage(ayah.page, pageData);
 
-async function restoreSavedAyah(suraNo, ayahNo) {
-  const ayahData = await getAyahBySuraAndAya(suraNo, ayahNo);
-  if (!ayahData) return;
+  saveSetting('currentSura', ayah.sura_no);
+  saveSetting('currentAyah', ayah.aya_no);
 
-  state.currentAyah = ayahData;
-  state.currentSura = suraNo;
-
-  getEl('surah-select').value = suraNo;
-  populateAyahSelector(suraNo);
-  getEl('ayah-select').value = ayahNo;
-  updatePageInfo(ayahData);
-  activateAyahInDOM(suraNo, ayahNo);
+  syncSelectors();
+  updatePageInfo(ayah);
+  highlightActiveAyah();
   updateNavButtonStates();
 }
 
-function setCurrentAyah(ayahData, { play = false } = {}) {
-  state.currentAyah = ayahData;
-  state.currentSura = ayahData.sura_no;
+/**
+ * Go to any ayah. If audio was playing it carries on from there, unless `play`
+ * says otherwise.
+ */
+async function goToAyah(ref, { play = state.isPlaying || !!_nav?.play } = {}) {
+  if (!ref || !state.quranIndex) return;
+  stopAudio();
+  const nav = (_nav = { ...ref, play });
 
-  getEl('surah-select').value = ayahData.sura_no;
-  getEl('ayah-select').value = ayahData.aya_no;
-  updatePageInfo(ayahData);
-
-  saveSetting('currentSura', ayahData.sura_no);
-  saveSetting('currentAyah', ayahData.aya_no);
-
-  activateAyahInDOM(ayahData.sura_no, ayahData.aya_no);
-  updateNavButtonStates();
-
-  if (play) playAudio();
+  try {
+    const pageData = await loadPageChunk(getPageOfAyah(ref));
+    if (_nav !== nav) return; // superseded by a newer navigation
+    _nav = null;
+    showAyah(findAyah(pageData, ref), pageData);
+    if (nav.play) playAudio();
+  } catch (err) {
+    if (_nav !== nav) return;
+    _nav = null;
+    console.error('Navigation failed:', err);
+    showToast('تعذّر تحميل الصفحة. تحقّق من اتصالك بالإنترنت.');
+    syncSelectors();
+  }
 }
 
-function selectAndPlayAyah(ayahData) {
-  if (state.isPlaying) stopAudio();
-  setCurrentAyah(ayahData, { play: true });
+/** Where relative navigation starts: the pending target, else the current ayah */
+function navigationOrigin() {
+  return _nav || state.currentAyah || { sura_no: 1, aya_no: 1 };
 }
 
-function handleAyahClickWithToggle(e, ayah) {
-  const isSameAyah =
-    state.currentAyah &&
-    state.currentAyah.sura_no === ayah.sura_no &&
-    state.currentAyah.aya_no === ayah.aya_no;
+function goToPage(pageNum) {
+  if (!state.quranIndex || pageNum < 1 || pageNum > TOTAL_PAGES) return;
+  goToAyah(firstAyahOf(state.quranIndex.page_start, pageNum));
+}
 
-  if (isSameAyah) {
-    togglePauseResume();
-  } else {
-    state.currentAyah = ayah;
-    state.currentSura = ayah.sura_no;
+function stepPage(delta) {
+  if (state.quranIndex) goToPage(getPageOfAyah(navigationOrigin()) + delta);
+}
 
-    getEl('surah-select').value = ayah.sura_no;
-    getEl('ayah-select').value = ayah.aya_no;
-    updatePageInfo(ayah);
-    saveSetting('currentSura', ayah.sura_no);
-    saveSetting('currentAyah', ayah.aya_no);
-    activateAyahInDOM(ayah.sura_no, ayah.aya_no);
-    updateNavButtonStates();
+function stepSurah(delta) {
+  const sura_no = navigationOrigin().sura_no + delta;
+  if (sura_no >= 1 && sura_no <= TOTAL_SURAS) goToAyah({ sura_no, aya_no: 1 });
+}
 
-    if (state.audioPlayer) {
-      state.audioPlayer.pause();
-      state.audioPlayer.src = '';
+function bottomNavNext() {
+  goToAyah(nextAyahRef(navigationOrigin()));
+}
+function bottomNavPrev() {
+  goToAyah(prevAyahRef(navigationOrigin()));
+}
+function bottomNavNextSurah() {
+  stepSurah(1);
+}
+function bottomNavPrevSurah() {
+  stepSurah(-1);
+}
+
+function handleAyahClick(e) {
+  const el = e.target.closest('.ayah');
+  if (!el) return;
+  const ref = { sura_no: +el.dataset.sura, aya_no: +el.dataset.ayah };
+  if (!_nav && isSameAyah(ref, state.currentAyah)) togglePauseResume();
+  else goToAyah(ref, { play: true });
+}
+
+function updateNavButtonStates() {
+  const ayah = state.currentAyah;
+  const setDisabled = (id, disabled) => (getEl(id).disabled = disabled);
+  setDisabled('nav-prev-surah', !ayah || ayah.sura_no === 1);
+  setDisabled('nav-next-surah', !ayah || ayah.sura_no === TOTAL_SURAS);
+  setDisabled('nav-prev-ayah', !ayah || !prevAyahRef(ayah));
+  setDisabled('nav-next-ayah', !ayah || !nextAyahRef(ayah));
+  setDisabled('prev-page', !ayah || state.currentPage === 1);
+  setDisabled('next-page', !ayah || state.currentPage === TOTAL_PAGES);
+}
+
+// ─── Audio sources ────────────────────────────────────────────────────────────
+
+function buildLocalAudioPath(reciter, suraNo, ayahNo) {
+  const { audioDir } = RIWAYA_CONFIG[state.currentRiwaya];
+  return `assets/audio_local/${audioDir}/${reciter}/${pad3(suraNo)}/${pad3(ayahNo)}.mp3`;
+}
+
+async function checkLocalAudioAvailable(reciter, suraNo) {
+  const key = `${state.currentRiwaya}/${reciter}/${suraNo}`;
+  if (!(key in state.localAudioCache)) {
+    try {
+      const res = await fetch(buildLocalAudioPath(reciter, suraNo, 1), {
+        method: 'HEAD',
+      });
+      const type = res.headers.get('Content-Type') || '';
+      state.localAudioCache[key] = res.ok && type.includes('audio');
+    } catch {
+      return false; // network problem: ask again next time
     }
-    state.isPlaying = false;
-    state.currentRepeatCount = 0;
-    state.currentPlayModeRepeatCount = 0;
-
-    setTimeout(() => playAudio(), 100);
   }
+  return state.localAudioCache[key];
 }
 
-function selectFirstAyahOfSurah(suraNo) {
-  getAyahBySuraAndAya(suraNo, 1).then((firstAyah) => {
-    if (!firstAyah) return;
-    state.currentAyah = firstAyah;
-    state.currentSura = suraNo;
-    getEl('ayah-select').value = 1;
-    updatePageInfo(firstAyah);
-    saveSetting('currentAyah', 1);
-    setTimeout(() => activateAyahInDOM(suraNo, 1), 100);
+/** All online URLs of an ayah, in random order to spread load over accounts. */
+async function getCloudAudioUrls(reciter, suraNo, ayahNo) {
+  const chunk = await loadAudioChunk(reciter, suraNo);
+  const ayahKey = pad3(ayahNo);
+  const entries = [chunk.ayahs?.[ayahKey] ?? []].flat();
+
+  return shuffle(entries).map((entry) => {
+    // split_reciters.py stores plain URLs when they share no common structure
+    if (typeof entry === 'string') return entry;
+    const [acc, tok] = entry;
+    return chunk.pre_v
+      ? `${chunk.base}${acc}/${chunk.pre_v}/${tok}/${chunk.path}${ayahKey}.mp3` // Cloudinary
+      : `${chunk.base}${acc}/${chunk.path}${tok}`; // ImageKit
   });
 }
 
-// ─── Audio ────────────────────────────────────────────────────────────────────
+/** Offline file first when there is one, then every online copy. */
+async function getAudioSources(reciter, suraNo, ayahNo) {
+  const [hasLocal, cloudUrls] = await Promise.all([
+    checkLocalAudioAvailable(reciter, suraNo),
+    getCloudAudioUrls(reciter, suraNo, ayahNo).catch((err) => {
+      console.warn('Audio chunk unavailable:', err);
+      return [];
+    }),
+  ]);
+  return hasLocal
+    ? [buildLocalAudioPath(reciter, suraNo, ayahNo), ...cloudUrls]
+    : cloudUrls;
+}
+
+// ─── Playback ─────────────────────────────────────────────────────────────────
 
 function initializeAudioPlayer() {
-  state.audioPlayer = getEl('audio-player');
-  if (!state.audioPlayer) return;
+  const player = (state.audioPlayer = getEl('audio-player'));
 
-  state.audioPlayer.addEventListener('ended', () => {
-    state.currentRepeatCount++;
-    const repeatControl = getEl('repeat-control').value;
-    const maxRepeat =
-      repeatControl === 'infinite' ? Infinity : parseInt(repeatControl);
-
-    if (state.currentRepeatCount < maxRepeat) {
-      state.audioPlayer.play();
-    } else {
-      state.currentRepeatCount = 0;
-      state.currentPlayIndex++;
-
-      if (state.currentPlayIndex < state.playQueue.length) {
-        playNextInQueue();
-      } else {
-        state.currentPlayModeRepeatCount++;
-        if (state.currentPlayModeRepeatCount < maxRepeat) {
-          state.currentPlayIndex = 0;
-          state.currentRepeatCount = 0;
-          rebuildFullPlayQueue();
-          playNextInQueue();
-        } else {
-          state.currentPlayModeRepeatCount = 0;
-          stopAudio();
-        }
-      }
-    }
-  });
-
-  state.audioPlayer.addEventListener('play', () => {
+  player.addEventListener('play', () => {
     state.isPlaying = true;
+    syncPlaybackUI();
     highlightActiveAyah();
-    updatePauseButton();
+    clearProgressHideTimeout();
+    setAudioProgressActive(true);
+    startProgressRAF();
   });
 
-  state.audioPlayer.addEventListener('pause', () => {
+  player.addEventListener('playing', () => {
+    state.failedAyahsInARow = 0;
+  });
+
+  player.addEventListener('pause', () => {
+    stopProgressRAF();
+    // Also fires when an ayah ends or is being replaced; neither is a pause
+    if (!player.paused || player.ended || state.isLoadingAudio) return;
     state.isPlaying = false;
-    updatePauseButton();
+    syncPlaybackUI();
+    setAudioProgressActive(false);
+  });
+
+  player.addEventListener('ended', () => {
+    stopProgressRAF();
+    setAudioProgress(1);
+    _progressHideTimeoutId = setTimeout(() => {
+      setAudioProgressActive(false);
+      setAudioProgress(0);
+    }, 300);
+    handleAyahEnded();
+  });
+
+  player.addEventListener('emptied', resetProgress);
+
+  player.addEventListener('error', () => {
+    if (player.error && hasActiveAudioSrc()) tryNextAudioSource();
   });
 }
 
-async function playAudio() {
-  state.selectedReciter = getEl('reciter-select').value;
+/**
+ * Every ayah is played N times, then the whole queue N times. In ayah mode the
+ * queue is that one ayah, so repeating it as well would play it N² times.
+ */
+function handleAyahEnded() {
+  const setting = getEl('repeat-control').value;
+  const repeats = setting === 'infinite' ? Infinity : parseInt(setting);
 
-  if (!state.selectedReciter) {
+  state.currentRepeatCount++;
+  if (state.currentRepeatCount < repeats) {
+    startPlayer();
+    return;
+  }
+
+  const finished = state.playQueue[state.currentPlayIndex];
+  state.currentRepeatCount = 0;
+  state.currentPlayIndex++;
+  if (state.currentPlayIndex < state.playQueue.length) {
+    playCurrentInQueue();
+    return;
+  }
+
+  state.currentPlayModeRepeatCount++;
+  if (
+    getEl('play-mode').value !== 'aya' &&
+    state.currentPlayModeRepeatCount < repeats
+  ) {
+    state.playQueue = buildPlayQueue(finished, { whole: true });
+    state.currentPlayIndex = 0;
+    playCurrentInQueue();
+  } else {
+    stopAudio();
+  }
+}
+
+/** Ayahs to play for the selected mode, from `ref` on (or the `whole` section) */
+function buildPlayQueue(ref, { whole = false } = {}) {
+  const { page_start, juz_start } = state.quranIndex;
+  let first;
+  let end = null; // exclusive; null = up to the end of the mushaf
+
+  const useSection = (starts) => {
+    const number = findSection(starts, ref);
+    first = firstAyahOf(starts, number);
+    if (number < starts.length) end = firstAyahOf(starts, number + 1);
+  };
+
+  switch (getEl('play-mode').value) {
+    case 'page':
+      useSection(page_start);
+      break;
+    case 'juz':
+      useSection(juz_start);
+      break;
+    case 'sura':
+      first = { sura_no: ref.sura_no, aya_no: 1 };
+      end = { sura_no: ref.sura_no + 1, aya_no: 1 };
+      break;
+    default:
+      return [{ sura_no: ref.sura_no, aya_no: ref.aya_no }];
+  }
+
+  const queue = [];
+  let next = whole ? first : { sura_no: ref.sura_no, aya_no: ref.aya_no };
+  while (next && !isSameAyah(next, end)) {
+    queue.push(next);
+    next = nextAyahRef(next);
+  }
+  return queue;
+}
+
+function playAudio() {
+  if (!getEl('reciter-select').value) {
     showToast('الرجاء اختيار القارئ');
     return;
   }
@@ -852,301 +743,148 @@ async function playAudio() {
     return;
   }
 
-  // Pre-load the audio chunk for the current surah before building the queue
-  await loadAudioSurahChunk(state.selectedReciter, state.currentAyah.sura_no);
-  // Background-load adjacent surahs
-  prefetchAdjacentAudioChunks(state.selectedReciter, state.currentAyah.sura_no);
-
-  const useLocal = await checkLocalAudioAvailable(
-    state.selectedReciter,
-    state.currentAyah.sura_no,
-  );
-  state.useLocalAudio = useLocal;
-
-  buildPlayQueue();
-
-  if (state.playQueue.length === 0) {
-    showToast('لا توجد ملفات صوتية للتشغيل');
-    return;
-  }
-
+  state.playQueue = buildPlayQueue(state.currentAyah);
   state.currentPlayIndex = 0;
   state.currentRepeatCount = 0;
   state.currentPlayModeRepeatCount = 0;
-
-  playNextInQueue();
+  state.failedAyahsInARow = 0;
+  playCurrentInQueue();
 }
 
-function buildPlayQueue() {
-  state.playQueue = [];
-  const playMode = getEl('play-mode').value;
-
-  const sliceFromCurrent = (ayahs) => {
-    const startIndex = state.currentAyah
-      ? ayahs.findIndex((a) => a.id === state.currentAyah.id)
-      : 0;
-    return startIndex >= 0 ? ayahs.slice(startIndex) : ayahs;
-  };
-
-  switch (playMode) {
-    case 'aya':
-      if (state.currentAyah) state.playQueue.push(state.currentAyah);
-      break;
-    case 'page':
-      state.playQueue = sliceFromCurrent(getAyahsOnPage(state.currentPage));
-      break;
-    case 'sura':
-      state.playQueue = sliceFromCurrent(
-        state.quranData.filter((item) => item.sura_no === state.currentSura),
-      );
-      break;
-    case 'juz':
-      state.playQueue = sliceFromCurrent(
-        state.quranData.filter((item) => item.jozz === state.currentJuz),
-      );
-      break;
-  }
-}
-
-function rebuildFullPlayQueue() {
-  state.playQueue = [];
-  const playMode = getEl('play-mode').value;
-
-  switch (playMode) {
-    case 'aya':
-      if (state.currentAyah) state.playQueue.push(state.currentAyah);
-      break;
-    case 'page':
-      state.playQueue = getAyahsOnPage(state.currentPage);
-      break;
-    case 'sura':
-      state.playQueue = state.quranData.filter(
-        (item) => item.sura_no === state.currentSura,
-      );
-      break;
-    case 'juz':
-      state.playQueue = state.quranData.filter(
-        (item) => item.jozz === state.currentJuz,
-      );
-      break;
-  }
-}
-
-async function playNextInQueue() {
-  if (state.currentPlayIndex >= state.playQueue.length) {
+async function playCurrentInQueue() {
+  const token = ++_playToken;
+  const ref = state.playQueue[state.currentPlayIndex];
+  const reciter = getEl('reciter-select').value;
+  if (!ref || !reciter) {
     stopAudio();
     return;
   }
 
-  const ayah = state.playQueue[state.currentPlayIndex];
-  state.selectedReciter = getEl('reciter-select')?.value || '';
+  state.isPlaying = true;
+  state.isLoadingAudio = true;
+  syncPlaybackUI();
 
-  // Check/update local audio availability for this surah
-  const cacheKey = `${state.selectedReciter}/${ayah.sura_no}`;
-  if (!(cacheKey in state.localAudioCache)) {
-    checkLocalAudioAvailable(state.selectedReciter, ayah.sura_no).then((ok) => {
-      state.useLocalAudio = ok;
-    });
-  } else {
-    state.useLocalAudio = state.localAudioCache[cacheKey];
+  let pageData;
+  let sources;
+  try {
+    [pageData, sources] = await Promise.all([
+      loadPageChunk(getPageOfAyah(ref)),
+      getAudioSources(reciter, ref.sura_no, ref.aya_no),
+    ]);
+  } catch (err) {
+    if (token !== _playToken) return;
+    console.error('Playback failed:', err);
+    stopAudio();
+    showToast('تعذّر تحميل الصفحة. تحقّق من اتصالك بالإنترنت.');
+    return;
   }
+  if (token !== _playToken) return; // stopped or replaced meanwhile
 
-  let audioSrc;
-  if (state.useLocalAudio) {
-    audioSrc = buildAudioPath(state.selectedReciter, ayah.sura_no, ayah.aya_no);
-  } else {
-    // getFallbackAudioUrl is now async
-    audioSrc =
-      (await getFallbackAudioUrl(
-        state.selectedReciter,
-        ayah.sura_no,
-        ayah.aya_no,
-      )) || buildAudioPath(state.selectedReciter, ayah.sura_no, ayah.aya_no);
-  }
+  state.isLoadingAudio = false;
+  state.audioSources = sources;
+  state.audioSourceIndex = -1;
+  showAyah(findAyah(pageData, ref), pageData);
+  updateMediaMetadata();
+  tryNextAudioSource();
 
-  if (state.audioPlayer) {
-    state.audioPlayer.src = audioSrc;
-    state.audioPlayer.playbackRate = parseFloat(
-      getEl('speed-control')?.value || '1',
-    );
-    state.audioPlayer.play().catch((error) => {
-      console.error('Error playing audio:', error);
-      state.currentRepeatCount = 0;
-      state.currentPlayIndex++;
-      if (state.currentPlayIndex < state.playQueue.length) playNextInQueue();
-    });
-  }
-
-  state.currentAyah = ayah;
-  state.currentSura = ayah.sura_no;
-  saveSetting('currentAyah', ayah.aya_no);
-  saveSetting('currentSura', ayah.sura_no);
-
-  updateSidebarSelectors();
-  updatePageInfo(ayah);
-  highlightActiveAyah();
-  updateNavButtonStates();
-
-  const ayahElement = document.querySelector(
-    `[data-sura="${ayah.sura_no}"][data-ayah="${ayah.aya_no}"]`,
-  );
-
-  if (ayahElement) {
-    ayahElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  } else {
-    const ayahPage = parseInt(ayah.page.split('-')[0]);
-    if (ayahPage !== state.currentPage) {
-      displayPage(ayahPage, true).then(() => {
-        const el = activateAyahInDOM(ayah.sura_no, ayah.aya_no);
-        if (el) updateSidebarSelectors();
-      });
-    }
-  }
+  if (ref.sura_no < TOTAL_SURAS)
+    loadAudioChunk(reciter, ref.sura_no + 1).catch(() => {});
 }
 
-function highlightActiveAyah() {
-  if (state.currentAyah)
-    activateAyahInDOM(state.currentAyah.sura_no, state.currentAyah.aya_no);
-}
-
-async function jumpToFirstAyahOfPage(pageNum, shouldPlay = false) {
-  const pageData = await loadPageChunk(pageNum);
-  if (pageData.length === 0) return;
-
-  const firstAyah = pageData[0];
-
-  if (state.audioPlayer) {
-    state.audioPlayer.pause();
-    state.audioPlayer.src = '';
-  }
-  state.isPlaying = false;
-  state.playQueue = [];
-  state.currentPlayIndex = 0;
-  state.currentRepeatCount = 0;
-  state.currentPlayModeRepeatCount = 0;
-
-  state.currentAyah = firstAyah;
-  state.currentSura = firstAyah.sura_no;
-  state.currentJuz = firstAyah.jozz;
-
-  getEl('surah-select').value = firstAyah.sura_no;
-  getEl('juz-select').value = firstAyah.jozz;
-  getEl('page-select').value = pageNum;
-  populateAyahSelector(firstAyah.sura_no);
-  getEl('ayah-select').value = firstAyah.aya_no;
-
-  saveSetting('currentAyah', firstAyah.aya_no);
-  saveSetting('currentSura', firstAyah.sura_no);
-  saveSetting('currentJuz', firstAyah.jozz);
-
-  updatePageInfo(firstAyah);
-
-  setTimeout(() => {
-    activateAyahInDOM(firstAyah.sura_no, firstAyah.aya_no);
-    updateNavButtonStates();
-    if (shouldPlay && getEl('reciter-select').value) playAudio();
-  }, 100);
-}
-
-function hasActiveAudioSrc() {
-  return !!(
-    state.audioPlayer?.src &&
-    state.audioPlayer.src !== '' &&
-    state.audioPlayer.src !== window.location.href
-  );
-}
-
-function clearAudioForNavigation() {
-  if (state.audioPlayer) {
-    state.audioPlayer.pause();
-    state.audioPlayer.src = '';
-  }
-  state.isPlaying = false;
-  state.playQueue = [];
-  state.currentPlayIndex = 0;
-  state.currentRepeatCount = 0;
-  state.currentPlayModeRepeatCount = 0;
-  updatePauseButton();
-  syncBottomPlayIcon();
-}
-
-function stopAudio() {
-  if (state.audioPlayer) {
-    state.audioPlayer.pause();
-    state.audioPlayer.currentTime = 0;
-    state.audioPlayer.src = '';
-  }
-  state.isPlaying = false;
-  state.currentPlayIndex = 0;
-  state.currentRepeatCount = 0;
-  state.currentPlayModeRepeatCount = 0;
-  state.playQueue = [];
-
-  updatePauseButton();
-  syncBottomPlayIcon();
-  clearProgressHideTimeout();
-  stopProgressRAF();
-  setAudioProgressActive(false);
-  setAudioProgress(0);
-}
-
-function togglePauseResume() {
-  if (!state.audioPlayer) return;
-
-  const hasSrc =
-    state.audioPlayer.src &&
-    state.audioPlayer.src !== '' &&
-    state.audioPlayer.src !== window.location.href;
-  if (!hasSrc) {
-    if (state.currentAyah) playAudio();
+/** Play the next candidate URL of the current ayah; skip the ayah if none work */
+function tryNextAudioSource() {
+  state.audioSourceIndex++;
+  const src = state.audioSources[state.audioSourceIndex];
+  if (src) {
+    state.audioPlayer.src = src;
+    state.audioPlayer.playbackRate = parseFloat(getEl('speed-control').value);
+    startPlayer();
     return;
   }
 
-  if (state.audioPlayer.paused) {
-    state.audioPlayer.play().catch(() => {
-      if (state.currentAyah) playAudio();
-    });
+  state.failedAyahsInARow++;
+  state.currentRepeatCount = 0;
+  state.currentPlayIndex++;
+  if (
+    state.failedAyahsInARow < MAX_FAILED_AYAHS &&
+    state.currentPlayIndex < state.playQueue.length
+  ) {
+    playCurrentInQueue();
   } else {
-    state.audioPlayer.pause();
+    stopAudio();
+    showToast('تعذّر تشغيل الصوت. تحقّق من اتصالك بالإنترنت.');
   }
 }
 
-function updatePauseButton() {
-  const pauseBtn = getEl('pause-btn');
-  const isPaused = state.audioPlayer?.paused ?? true;
-  const html =
-    isPaused || !state.isPlaying
-      ? '<i class="bi bi-play-fill"></i> استئناف'
-      : '<i class="bi bi-pause-fill"></i> إيقاف مؤقت';
-  if (pauseBtn) pauseBtn.innerHTML = html;
+/** Media failures arrive through the 'error' event, so only the rest matters. */
+function startPlayer() {
+  state.audioPlayer.play().catch((err) => {
+    if (err.name !== 'NotAllowedError') return;
+    // Autoplay was blocked: wait for the user to press play
+    state.isPlaying = false;
+    syncPlaybackUI();
+  });
 }
 
-async function changeReciterDuringPlayback(newReciter) {
-  if (!state.currentAyah || !state.audioPlayer) return;
+function hasActiveAudioSrc() {
+  return state.audioPlayer.hasAttribute('src');
+}
 
-  const isActivelyPlaying = !state.audioPlayer.paused;
-  const isPaused = state.audioPlayer.paused && hasActiveAudioSrc();
-  if (!isActivelyPlaying && !isPaused) return;
+function stopAudio() {
+  _playToken++;
+  if (_nav) _nav.play = false;
 
-  const ayah = state.playQueue[state.currentPlayIndex] ?? state.currentAyah;
-  const useLocal = await checkLocalAudioAvailable(newReciter, ayah.sura_no);
-  state.useLocalAudio = useLocal;
-
-  const audioSrc = useLocal
-    ? buildAudioPath(newReciter, ayah.sura_no, ayah.aya_no)
-    : (await getFallbackAudioUrl(newReciter, ayah.sura_no, ayah.aya_no)) ||
-      buildAudioPath(newReciter, ayah.sura_no, ayah.aya_no);
-
-  state.audioPlayer.src = audioSrc;
-  state.audioPlayer.playbackRate = parseFloat(
-    getEl('speed-control')?.value || '1',
-  );
-
-  if (isActivelyPlaying) {
-    state.audioPlayer.play().catch((error) => {
-      console.error('Error playing audio with new reciter:', error);
-    });
+  state.audioPlayer.pause();
+  if (hasActiveAudioSrc()) {
+    state.audioPlayer.removeAttribute('src');
+    state.audioPlayer.load();
   }
+  state.isPlaying = false;
+  state.isLoadingAudio = false;
+  state.playQueue = [];
+  state.currentPlayIndex = 0;
+  state.currentRepeatCount = 0;
+  state.currentPlayModeRepeatCount = 0;
+
+  syncPlaybackUI();
+  resetProgress();
+}
+
+function togglePauseResume() {
+  if (state.isLoadingAudio) stopAudio();
+  else if (!hasActiveAudioSrc()) playAudio();
+  else if (state.audioPlayer.paused) startPlayer();
+  else state.audioPlayer.pause();
+}
+
+/** Bring the play/pause buttons in line with the state */
+function syncPlaybackUI() {
+  getEl('pause-btn').innerHTML = state.isPlaying
+    ? '<i class="bi bi-pause-fill"></i> إيقاف مؤقت'
+    : '<i class="bi bi-play-fill"></i> استئناف';
+  getEl('bottom-play-icon').className = state.isPlaying
+    ? 'bi bi-pause-fill'
+    : 'bi bi-play-fill';
+  if ('mediaSession' in navigator)
+    navigator.mediaSession.playbackState = state.isPlaying
+      ? 'playing'
+      : hasActiveAudioSrc()
+        ? 'paused'
+        : 'none';
+}
+
+/** Restart the current ayah with the new reciter, keeping the queue position */
+function changeReciterDuringPlayback() {
+  if (state.isPlaying) playCurrentInQueue();
+  else if (hasActiveAudioSrc()) stopAudio(); // resuming loads the new reciter
+}
+
+function changePlayModeDuringPlayback() {
+  const ref = state.playQueue[state.currentPlayIndex];
+  if (!ref) return;
+  state.playQueue = buildPlayQueue(ref);
+  state.currentPlayIndex = 0;
+  state.currentPlayModeRepeatCount = 0;
 }
 
 function changeSpeed(direction) {
@@ -1173,178 +911,75 @@ function changeSpeed(direction) {
   syncBottomSpeedLabel();
 }
 
-async function navigateToAyah(ayahData) {
-  const targetPage = parseInt(ayahData.page.split('-')[0]);
-  const wasPlaying = state.isPlaying;
-  const wasPaused = !wasPlaying && hasActiveAudioSrc();
+// ─── Media Session (lock screen / headset controls) ───────────────────────────
 
-  if (wasPlaying) stopAudio();
-  else if (wasPaused) clearAudioForNavigation();
-
-  if (targetPage !== state.currentPage) {
-    await displayPage(targetPage, true);
-    setTimeout(() => {
-      setCurrentAyah(ayahData, { play: wasPlaying });
-      populateAyahSelector(ayahData.sura_no);
-      getEl('surah-select').value = ayahData.sura_no;
-      getEl('ayah-select').value = ayahData.aya_no;
-    }, 150);
-  } else {
-    if (ayahData.sura_no !== state.currentSura) {
-      populateAyahSelector(ayahData.sura_no);
-      getEl('surah-select').value = ayahData.sura_no;
+function initializeMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  const handlers = {
+    play: togglePauseResume,
+    pause: togglePauseResume,
+    stop: stopAudio,
+    nexttrack: bottomNavNext,
+    previoustrack: bottomNavPrev,
+  };
+  Object.entries(handlers).forEach(([action, handler]) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, () => handler());
+    } catch {
+      /* action not supported by this browser */
     }
-    setCurrentAyah(ayahData, { play: wasPlaying });
-    getEl('ayah-select').value = ayahData.aya_no;
-  }
+  });
+}
+
+function updateMediaMetadata() {
+  if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
+  const { sura_name_ar, aya_no } = state.currentAyah;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: `سورة ${sura_name_ar.trim()} - آية ${aya_no}`,
+    artist: getEl('reciter-select').selectedOptions[0]?.textContent || '',
+    album: getEl('riwaya-select').selectedOptions[0]?.textContent || '',
+    artwork: [{ src: 'assets/imgs/app_icon.png' }],
+  });
 }
 
 // ─── Event Listeners ──────────────────────────────────────────────────────────
 
 function initializeEventListeners() {
-  const riwayaSelect = getEl('riwaya-select');
-  if (riwayaSelect) {
-    riwayaSelect.addEventListener('change', (e) =>
-      switchRiwaya(e.target.value),
-    );
-  }
+  const onChange = (id, handler) =>
+    getEl(id).addEventListener('change', (e) => handler(e.target.value));
 
-  // Surah selector
-  getEl('surah-select').addEventListener('change', async (e) => {
-    if (state.isSwitchingRiwaya) return;
-    const suraNo = parseInt(e.target.value);
-    state.currentSura = suraNo;
-
-    const pageNum =
-      parseInt(state.quranIndex?.sura_to_page?.[String(suraNo)]) || 1;
-    await displayPage(pageNum, true);
-    getEl('surah-select').value = suraNo;
-    populateAyahSelector(suraNo);
-
-    const firstAyah = await getAyahBySuraAndAya(suraNo, 1);
-    if (!firstAyah) return;
-
-    state.currentAyah = firstAyah;
-    saveSetting('currentSura', suraNo);
-    saveSetting('currentAyah', firstAyah.aya_no);
-
-    const wasPlaying = state.isPlaying;
-    const wasPaused = !wasPlaying && hasActiveAudioSrc();
-    if (wasPlaying) stopAudio();
-    else if (wasPaused) clearAudioForNavigation();
-
-    setTimeout(() => {
-      activateAyahInDOM(suraNo, 1);
-      getEl('ayah-select').value = 1;
-      updatePageInfo(firstAyah);
-      updateNavButtonStates();
-      if (wasPlaying && getEl('reciter-select').value) playAudio();
-    }, 100);
-  });
-
-  // Juz selector
-  getEl('juz-select').addEventListener('change', async (e) => {
-    if (state.isSwitchingRiwaya) return;
-    const juzNo = parseInt(e.target.value);
-    state.currentJuz = juzNo;
-    saveSetting('currentJuz', juzNo);
-
-    const pageNum =
-      parseInt(state.quranIndex?.juz_to_page?.[String(juzNo)]) || 1;
-    const wasPlaying = state.isPlaying;
-    await displayPage(pageNum);
-    jumpToFirstAyahOfPage(pageNum, wasPlaying);
-  });
-
-  // Page selector
-  getEl('page-select').addEventListener('change', async (e) => {
-    if (state.isSwitchingRiwaya) return;
-    const pageNum = parseInt(e.target.value);
-    const wasPlaying = state.isPlaying;
-    await displayPage(pageNum);
-    jumpToFirstAyahOfPage(pageNum, wasPlaying);
-  });
-
-  // Ayah selector
-  getEl('ayah-select').addEventListener('change', async (e) => {
-    const ayahNo = parseInt(e.target.value);
-    if (!ayahNo) return;
-
-    const ayahData = await getAyahBySuraAndAya(state.currentSura, ayahNo);
-    if (!ayahData) return;
-
-    const wasPlaying = state.isPlaying;
-    const wasPaused = !wasPlaying && hasActiveAudioSrc();
-    const ayahPage = parseInt(ayahData.page.split('-')[0]);
-
-    if (ayahPage !== state.currentPage) {
-      await displayPage(ayahPage, true);
-      setTimeout(() => {
-        if (wasPlaying) selectAndPlayAyah(ayahData);
-        else {
-          if (wasPaused) clearAudioForNavigation();
-          setCurrentAyah(ayahData);
-        }
-      }, 200);
-    } else {
-      if (wasPlaying) selectAndPlayAyah(ayahData);
-      else {
-        if (wasPaused) clearAudioForNavigation();
-        setCurrentAyah(ayahData);
-      }
-    }
-  });
-
-  // Reciter selector
-  getEl('reciter-select').addEventListener('change', (e) => {
-    const newReciter = e.target.value;
-    state.selectedReciter = newReciter;
-    saveSetting('reciter', newReciter);
-    changeReciterDuringPlayback(newReciter);
-  });
-
-  // Speed control
-  getEl('speed-control').addEventListener('change', (e) => {
-    const speed = e.target.value;
-    if (state.audioPlayer) state.audioPlayer.playbackRate = parseFloat(speed);
-    saveSetting('speed', speed);
-  });
-
-  // Repeat control
-  getEl('repeat-control').addEventListener('change', (e) =>
-    saveSetting('repeat', e.target.value),
+  // Navigation
+  onChange('riwaya-select', switchRiwaya);
+  onChange('surah-select', (v) => goToAyah({ sura_no: +v, aya_no: 1 }));
+  onChange('juz-select', (v) =>
+    goToAyah(firstAyahOf(state.quranIndex.juz_start, +v)),
   );
-
-  // Play mode
-  getEl('play-mode').addEventListener('change', (e) =>
-    saveSetting('playMode', e.target.value),
-  );
-
-  // Font size
-  getEl('font-size-control').addEventListener('change', (e) => {
-    applyFontSize(e.target.value);
-    saveSetting('fontSize', e.target.value);
+  onChange('page-select', (v) => goToPage(+v));
+  onChange('ayah-select', (v) => {
+    if (v) goToAyah({ sura_no: +getEl('ayah-select').dataset.sura, aya_no: +v });
   });
+  getEl('prev-page').addEventListener('click', () => stepPage(-1));
+  getEl('next-page').addEventListener('click', () => stepPage(1));
+  getEl('quran-text').addEventListener('click', handleAyahClick);
 
-  // Page navigation buttons
-  getEl('prev-page').addEventListener('click', () => {
-    if (state.currentPage > 1) {
-      const newPage = state.currentPage - 1;
-      const wasPlaying = state.isPlaying;
-      displayPage(newPage).then(() =>
-        jumpToFirstAyahOfPage(newPage, wasPlaying),
-      );
-    }
+  // Settings
+  onChange('reciter-select', (v) => {
+    saveSetting('reciter', v);
+    changeReciterDuringPlayback();
   });
-
-  getEl('next-page').addEventListener('click', () => {
-    if (state.currentPage < TOTAL_PAGES) {
-      const newPage = state.currentPage + 1;
-      const wasPlaying = state.isPlaying;
-      displayPage(newPage).then(() =>
-        jumpToFirstAyahOfPage(newPage, wasPlaying),
-      );
-    }
+  onChange('speed-control', (v) => {
+    state.audioPlayer.playbackRate = parseFloat(v);
+    saveSetting('speed', v);
+    syncBottomSpeedLabel();
+  });
+  onChange('repeat-control', (v) => saveSetting('repeat', v));
+  onChange('play-mode', (v) => {
+    saveSetting('playMode', v);
+    changePlayModeDuringPlayback();
+  });
+  onChange('font-size-control', (v) => {
+    applyFontSize(v);
+    saveSetting('fontSize', v);
   });
 
   // Playback buttons
@@ -1352,89 +987,40 @@ function initializeEventListeners() {
   getEl('pause-btn').addEventListener('click', togglePauseResume);
   getEl('stop-btn').addEventListener('click', stopAudio);
 
-  // Keyboard shortcuts
-  document.addEventListener('keydown', async (e) => {
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+  document.addEventListener('keydown', handleShortcut);
+}
 
-    if (e.code === 'Space') {
-      e.preventDefault();
-      const hasAudio = state.audioPlayer?.src && state.audioPlayer.src !== '';
-      if (hasAudio) togglePauseResume();
-      else if (state.currentAyah) playAudio();
-      return;
-    }
+function handleShortcut(e) {
+  // Leave browser shortcuts (Ctrl +/-, Alt+Left, …), form fields, the native
+  // player and open dialogs alone
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest?.('input, textarea, select, audio')) return;
+  if (document.querySelector('.modal.show')) return;
 
-    const numMatch = e.code.match(/^(?:Digit|Numpad)([0-9])$/);
-    if (
-      numMatch &&
-      state.audioPlayer?.src &&
-      state.audioPlayer.src !== '' &&
-      state.audioPlayer.duration
-    ) {
-      e.preventDefault();
-      state.audioPlayer.currentTime =
-        state.audioPlayer.duration * (parseInt(numMatch[1]) / 10);
-      return;
-    }
+  const digit = e.code.match(/^(?:Digit|Numpad)([0-9])$/);
+  if (digit) {
+    const { duration } = state.audioPlayer;
+    if (!hasActiveAudioSrc() || !Number.isFinite(duration)) return;
+    e.preventDefault();
+    state.audioPlayer.currentTime = duration * (digit[1] / 10);
+    return;
+  }
 
-    if (e.code === 'ArrowLeft') {
-      e.preventDefault();
-      if (state.currentAyah) {
-        const nextAyah = await getAyahBySuraAndAya(
-          state.currentAyah.sura_no,
-          state.currentAyah.aya_no + 1,
-        );
-        if (nextAyah) {
-          navigateToAyah(nextAyah);
-        } else {
-          const nextFirst = await getAyahBySuraAndAya(
-            state.currentAyah.sura_no + 1,
-            1,
-          );
-          if (nextFirst) navigateToAyah(nextFirst);
-        }
-      }
-      return;
-    }
-
-    if (e.code === 'ArrowRight') {
-      e.preventDefault();
-      if (state.currentAyah) {
-        const prevAyah = await getAyahBySuraAndAya(
-          state.currentAyah.sura_no,
-          state.currentAyah.aya_no - 1,
-        );
-        if (prevAyah) {
-          navigateToAyah(prevAyah);
-        } else if (state.currentAyah.sura_no > 1) {
-          // Last ayah of previous surah — need its count from index
-          const prevSuraInfo =
-            state.quranIndex?.sura_info?.[
-              String(state.currentAyah.sura_no - 1)
-            ];
-          if (prevSuraInfo) {
-            const lastAyah = await getAyahBySuraAndAya(
-              state.currentAyah.sura_no - 1,
-              prevSuraInfo.ayah_count,
-            );
-            if (lastAyah) navigateToAyah(lastAyah);
-          }
-        }
-      }
-      return;
-    }
-
-    if (e.code === 'Equal' || e.code === 'NumpadAdd') {
-      e.preventDefault();
-      changeSpeed(1);
-      return;
-    }
-    if (e.code === 'Minus' || e.code === 'NumpadSubtract') {
-      e.preventDefault();
-      changeSpeed(-1);
-      return;
-    }
-  });
+  const actions = {
+    Space: togglePauseResume,
+    ArrowLeft: bottomNavNext,
+    ArrowRight: bottomNavPrev,
+    Equal: () => changeSpeed(1),
+    NumpadAdd: () => changeSpeed(1),
+    Minus: () => changeSpeed(-1),
+    NumpadSubtract: () => changeSpeed(-1),
+  };
+  const action = actions[e.code];
+  if (!action) return;
+  // Space must still activate a button reached with the keyboard
+  if (e.code === 'Space' && e.target.matches?.('button:focus-visible')) return;
+  e.preventDefault();
+  action();
 }
 
 // ── Speed-dial FAB ──
@@ -1469,7 +1055,7 @@ document.addEventListener('keydown', function (e) {
 // ── Theme Toggle ──
 function toggleTheme() {
   const isLight = document.body.classList.toggle('light-mode');
-  localStorage.setItem('theme', isLight ? 'light' : 'dark');
+  saveSetting('theme', isLight ? 'light' : 'dark');
   updateThemeUI(isLight);
 }
 
@@ -1485,176 +1071,39 @@ function updateThemeUI(isLight) {
 }
 
 (function () {
-  let saved = localStorage.getItem('theme');
-  if (!saved) {
-    saved = 'light';
-    localStorage.setItem('theme', 'light');
-  }
-  const isLight = saved === 'light';
+  const isLight = readSetting('theme', 'light') === 'light';
   if (isLight) document.body.classList.add('light-mode');
   updateThemeUI(isLight);
 })();
 
 // ─── Settings ─────────────────────────────────────────────────────────────────
 
+/** Restore a <select>, ignoring saved values it no longer offers. */
+function restoreSelect(id, key, fallback) {
+  const select = getEl(id);
+  select.value = readSetting(key, fallback);
+  if (!select.value) select.value = fallback;
+  return select.value;
+}
+
 function loadSettings() {
-  const savedSpeed = localStorage.getItem('speed') || '1';
-  getEl('speed-control').value = savedSpeed;
+  restoreSelect('speed-control', 'speed', '1');
+  restoreSelect('repeat-control', 'repeat', '1');
+  restoreSelect('play-mode', 'playMode', 'sura');
+  applyFontSize(restoreSelect('font-size-control', 'fontSize', '28'));
 
-  const savedRepeat = localStorage.getItem('repeat') || '1';
-  getEl('repeat-control').value = savedRepeat;
-
-  const savedPlayMode = localStorage.getItem('playMode') || 'sura';
-  getEl('play-mode').value = savedPlayMode;
-
-  const savedFontSize = localStorage.getItem('fontSize') || '28';
-  getEl('font-size-control').value = savedFontSize;
-  applyFontSize(savedFontSize);
-
-  setTimeout(() => showWarshModal(), 2000);
+  setTimeout(showWarshModal, 2000);
 }
 
 // ─── Bottom Controls Bar ──────────────────────────────────────────────────────
 
 function syncBottomSpeedLabel() {
-  const sel = getEl('speed-control');
-  const label = getEl('bottom-speed-label');
-  if (sel && label) label.textContent = parseFloat(sel.value) + 'x';
-}
-
-function syncBottomPlayIcon() {
-  const icon = getEl('bottom-play-icon');
-  if (!icon) return;
-  icon.className = state.isPlaying ? 'bi bi-pause-fill' : 'bi bi-play-fill';
-}
-
-function updateNavButtonStates() {
-  const prevSurahBtn = document.querySelector(
-    '.ctrl-btn[onclick="bottomNavPrevSurah()"]',
-  );
-  const prevAyahBtn = document.querySelector(
-    '.ctrl-btn[onclick="bottomNavPrev()"]',
-  );
-  const nextAyahBtn = document.querySelector(
-    '.ctrl-btn[onclick="bottomNavNext()"]',
-  );
-  const nextSurahBtn = document.querySelector(
-    '.ctrl-btn[onclick="bottomNavNextSurah()"]',
-  );
-
-  if (!state.currentAyah) {
-    [prevSurahBtn, prevAyahBtn, nextAyahBtn, nextSurahBtn].forEach((b) => {
-      if (b) b.disabled = true;
-    });
-    return;
-  }
-
-  const sura = state.currentAyah.sura_no;
-  const aya = state.currentAyah.aya_no;
-  const suraInfo = state.quranIndex?.sura_info?.[String(sura)];
-  const ayahCount = suraInfo?.ayah_count || 0;
-
-  const hasPrevAyah = aya > 1;
-  const hasPrevSurah = sura > 1;
-  const hasNextAyah = aya < ayahCount || sura < 114;
-  const hasNextSurah = sura < 114;
-
-  if (prevAyahBtn) prevAyahBtn.disabled = !hasPrevAyah && !hasPrevSurah;
-  if (prevSurahBtn) prevSurahBtn.disabled = !hasPrevSurah;
-  if (nextAyahBtn) nextAyahBtn.disabled = !hasNextAyah;
-  if (nextSurahBtn) nextSurahBtn.disabled = !hasNextSurah;
+  getEl('bottom-speed-label').textContent =
+    parseFloat(getEl('speed-control').value) + 'x';
 }
 
 function bottomPlayPause() {
-  const hasAudio = state.audioPlayer?.src && state.audioPlayer.src !== '';
-  if (hasAudio) togglePauseResume();
-  else if (state.currentAyah) playAudio();
-  setTimeout(syncBottomPlayIcon, 100);
-}
-
-function bottomNavNext() {
-  if (!state.currentAyah) return;
-  const sura = state.currentAyah.sura_no;
-  const aya = state.currentAyah.aya_no;
-  const suraInfo = state.quranIndex?.sura_info?.[String(sura)];
-
-  if (suraInfo && aya < suraInfo.ayah_count) {
-    getAyahBySuraAndAya(sura, aya + 1).then((next) => {
-      if (next) navigateToAyah(next);
-    });
-  } else {
-    getAyahBySuraAndAya(sura + 1, 1).then((next) => {
-      if (next) navigateToAyah(next);
-    });
-  }
-}
-
-function bottomNavPrev() {
-  if (!state.currentAyah) return;
-  const sura = state.currentAyah.sura_no;
-  const aya = state.currentAyah.aya_no;
-
-  if (aya > 1) {
-    getAyahBySuraAndAya(sura, aya - 1).then((prev) => {
-      if (prev) navigateToAyah(prev);
-    });
-  } else if (sura > 1) {
-    const prevSuraInfo = state.quranIndex?.sura_info?.[String(sura - 1)];
-    if (prevSuraInfo) {
-      getAyahBySuraAndAya(sura - 1, prevSuraInfo.ayah_count).then((prev) => {
-        if (prev) navigateToAyah(prev);
-      });
-    }
-  }
-}
-
-function bottomNavPrevSurah() {
-  if (!state.currentAyah || state.currentAyah.sura_no <= 1) return;
-  getAyahBySuraAndAya(state.currentAyah.sura_no - 1, 1).then((a) => {
-    if (a) navigateToAyah(a);
-  });
-}
-
-function bottomNavNextSurah() {
-  if (!state.currentAyah || state.currentAyah.sura_no >= 114) return;
-  getAyahBySuraAndAya(state.currentAyah.sura_no + 1, 1).then((a) => {
-    if (a) navigateToAyah(a);
-  });
-}
-
-function initializeBottomControls() {
-  syncBottomSpeedLabel();
-  const player = getEl('audio-player');
-  if (player) {
-    player.addEventListener('play', () => {
-      setTimeout(syncBottomPlayIcon, 50);
-      clearProgressHideTimeout();
-      setAudioProgressActive(true);
-      startProgressRAF();
-    });
-    player.addEventListener('pause', () => {
-      setTimeout(syncBottomPlayIcon, 50);
-      stopProgressRAF();
-      setAudioProgressActive(false);
-    });
-    player.addEventListener('ended', () => {
-      setTimeout(syncBottomPlayIcon, 50);
-      stopProgressRAF();
-      setAudioProgress(1);
-      _progressHideTimeoutId = setTimeout(() => {
-        setAudioProgressActive(false);
-        setAudioProgress(0);
-      }, 300);
-    });
-    player.addEventListener('emptied', () => {
-      clearProgressHideTimeout();
-      stopProgressRAF();
-      setAudioProgressActive(false);
-      setAudioProgress(0);
-    });
-  }
-  const speedSel = getEl('speed-control');
-  if (speedSel) speedSel.addEventListener('change', syncBottomSpeedLabel);
+  togglePauseResume();
 }
 
 // ─── Audio progress RAF helpers ───────────────────────────────────────────────
@@ -1698,7 +1147,14 @@ function setAudioProgress(ratio) {
   if (fill) fill.style.width = (Math.min(ratio, 1) * 100).toFixed(3) + '%';
 }
 
-// ─── Utilities ────────────────────────────────────────────────────────────────
+function resetProgress() {
+  clearProgressHideTimeout();
+  stopProgressRAF();
+  setAudioProgressActive(false);
+  setAudioProgress(0);
+}
+
+// ─── Fullscreen & Warsh notice ────────────────────────────────────────────────
 
 function toggleFullscreen() {
   document.body.classList.toggle('fullscreen-mode');
@@ -1732,41 +1188,27 @@ function startWarshModalTimer() {
   }, 1000);
 }
 
+let _warshModalRequested = false;
+
 function showWarshModal() {
-  if (localStorage.getItem(WARSH_MODAL_KEY) === '1') return;
+  if (_warshModalRequested || readSetting(WARSH_MODAL_KEY) === '1') return;
   if (state.currentRiwaya !== 'warsh') return;
 
-  const modalEl = document.getElementById('warshInfoModal');
-  if (!modalEl) return;
-
-  const modal = bootstrap.Modal.getOrCreateInstance(modalEl, {
-    backdrop: 'static',
-    keyboard: false,
-  });
-
-  const bar = document.getElementById('warshProgressBar');
-  const btn = document.getElementById('warshCloseBtn');
-  if (bar) {
-    bar.style.transition = 'none';
-    bar.style.width = '100%';
+  // Never stack on top of another open dialog
+  if (document.querySelector('.modal.show')) {
+    setTimeout(showWarshModal, 2000);
+    return;
   }
-  if (btn) btn.classList.add('disabled');
 
+  const modalEl = getEl('warshInfoModal');
+  _warshModalRequested = true;
+  modalEl.addEventListener('shown.bs.modal', startWarshModalTimer, {
+    once: true,
+  });
   modalEl.addEventListener(
     'hidden.bs.modal',
-    () => {
-      localStorage.setItem(WARSH_MODAL_KEY, '1');
-    },
+    () => saveSetting(WARSH_MODAL_KEY, '1'),
     { once: true },
   );
-  modal.show();
-  modalEl.addEventListener(
-    'shown.bs.modal',
-    () => {
-      const b = document.getElementById('warshProgressBar');
-      if (b) b.style.transition = '';
-      startWarshModalTimer();
-    },
-    { once: true },
-  );
+  bootstrap.Modal.getOrCreateInstance(modalEl).show();
 }

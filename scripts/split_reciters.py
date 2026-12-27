@@ -25,8 +25,8 @@ All CDN types produce the same [account, token] structure.
   Only difference: pre_v present → Cloudinary reconstruction, absent → ImageKit.
 
 Usage:
-  python split_reciters.py --scan assets/audio_cloud
-  python split_reciters.py --input path/to/file.json --riwaya hafs
+  python scripts/split_reciters.py --scan assets/audio_cloud
+  python scripts/split_reciters.py --input path/to/file.json --riwaya hafs
 """
 
 import argparse
@@ -119,7 +119,7 @@ def build_chunk(ayah_url_map: dict) -> dict:
                 break
             ayah_map[k] = entries
 
-        if ok and len(paths) == 1:
+        if ok and len(paths) == 1 and len(pre_vs) == 1:
             return {
                 "base": "https://res.cloudinary.com/",
                 "pre_v": pre_vs.pop(),
@@ -129,8 +129,7 @@ def build_chunk(ayah_url_map: dict) -> dict:
 
     # ── ImageKit / generic ────────────────────────────────────────────────────
     if first[0] == "ik":
-        base_val = first[1]
-        paths = set()
+        bases, paths = set(), set()
         ayah_map = {}
         ok = True
 
@@ -141,7 +140,8 @@ def build_chunk(ayah_url_map: dict) -> dict:
                 if r[0] != "ik":
                     ok = False
                     break
-                _, _base, acc, path, filename = r
+                _, base, acc, path, filename = r
+                bases.add(base)
                 paths.add(path)
                 key = (acc, filename)
                 if key not in seen:
@@ -151,9 +151,10 @@ def build_chunk(ayah_url_map: dict) -> dict:
                 break
             ayah_map[k] = entries
 
-        if ok and len(paths) == 1:
+        # Mixed hosts cannot share one "base" — use the full-URL fallback instead
+        if ok and len(paths) == 1 and len(bases) == 1:
             return {
-                "base": base_val,
+                "base": bases.pop(),
                 "path": paths.pop(),
                 "ayahs": ayah_map,
             }
@@ -178,7 +179,8 @@ def flush_accumulator(output_base: Path) -> int:
         ):
             chunk = build_chunk(ayah_url_map)
             (out_dir / f"{int(surah_key):03d}.json").write_text(
-                json.dumps(chunk, ensure_ascii=False, separators=(",", ":"))
+                json.dumps(chunk, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
             )
             total += 1
 

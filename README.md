@@ -132,7 +132,7 @@ assets/audio_cloud/
 Each surah chunk contains CDN account/token pairs the app uses to reconstruct audio URLs at runtime. To regenerate:
 
 ```bash
-python split_reciters.py --scan assets/audio_cloud
+python scripts/split_reciters.py --scan assets/audio_cloud
 ```
 
 ## Keyboard Shortcuts

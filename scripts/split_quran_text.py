@@ -17,7 +17,8 @@ Input JSON structure (array of ayah objects):
 
 Output:
   assets/text/pages/<riwaya>/001.json  →  604 files (stripped of redundant fields)
-  assets/text/pages/<riwaya>/index.json  →  lightweight index with sura/juz→page map
+  assets/text/pages/<riwaya>/index.json  →  lightweight index: sura/juz→page maps plus
+                                            the first ayah of every page and juz
 
 Fields removed from every ayah in the chunk files:
   - "page"        → redundant: the file name IS the page number; JS injects it back
@@ -28,8 +29,8 @@ Fields kept:
   jozz, sura_no, sura_name_ar, aya_no, aya_no_marker, aya_text
 
 Usage:
-  python split_quran_text.py --input assets/text/warsh-quran.min.json --riwaya warsh
-  python split_quran_text.py --input assets/text/hafs-quran.min.json  --riwaya hafs
+  python scripts/split_quran_text.py --input assets/text/complete/warsh-quran.min.json --riwaya warsh
+  python scripts/split_quran_text.py --input assets/text/complete/hafs-quran.min.json  --riwaya hafs
 """
 
 import argparse
@@ -65,7 +66,6 @@ def split_quran(input_path: str, riwaya: str, output_dir: str):
     out_pages_dir = os.path.join(output_dir, "pages", riwaya)
     os.makedirs(out_pages_dir, exist_ok=True)
 
-    total_saved = 0
     for page_num in range(1, 605):
         ayahs = pages.get(page_num, [])
         slimmed = [slim_ayah(a) for a in ayahs]
@@ -84,6 +84,10 @@ def split_quran(input_path: str, riwaya: str, output_dir: str):
         "page_to_suras": {},  # "1" → [1]
         "page_to_juz": {},  # "1" → 1
         "sura_info": {},  # "1" → {"name_ar":"...", "name_en":"...", "ayah_count": N}
+        # [sura_no, aya_no] of the first ayah; position 0 is page 1 / juz 1.
+        # Lets the app locate any ayah without fetching page chunks.
+        "page_start": [],
+        "juz_start": [],
     }
 
     sura_ayah_counts: dict[int, int] = defaultdict(int)
@@ -91,6 +95,8 @@ def split_quran(input_path: str, riwaya: str, output_dir: str):
     juz_first_page: dict[int, int] = {}
     page_suras: dict[int, list] = defaultdict(list)
     page_juz: dict[int, int] = {}
+    page_start: dict[int, list] = {}
+    juz_start: dict[int, list] = {}
 
     sura_names: dict[int, dict] = {}
 
@@ -108,6 +114,8 @@ def split_quran(input_path: str, riwaya: str, output_dir: str):
         if sno not in page_suras[pno]:
             page_suras[pno].append(sno)
         page_juz[pno] = jno
+        page_start.setdefault(pno, [sno, item["aya_no"]])
+        juz_start.setdefault(jno, [sno, item["aya_no"]])
         if sno not in sura_names:
             sura_names[sno] = {
                 "name_ar": item["sura_name_ar"],
@@ -122,6 +130,9 @@ def split_quran(input_path: str, riwaya: str, output_dir: str):
         str(k): {**sura_names[k], "ayah_count": sura_ayah_counts[k]}
         for k in sorted(sura_names)
     }
+
+    index["page_start"] = [page_start[p] for p in range(1, 605)]
+    index["juz_start"] = [juz_start[j] for j in range(1, 31)]
 
     index_path = os.path.join(out_pages_dir, "index.json")
     with open(index_path, "w", encoding="utf-8") as f:
@@ -153,10 +164,10 @@ def main():
     split_quran(args.input, args.riwaya, args.output_dir)
     print("\nDone! Run for both riwaya:")
     print(
-        f"  python split_quran_text.py --input assets/text/warsh-quran.min.json --riwaya warsh"
+        f"  python scripts/split_quran_text.py --input assets/text/complete/warsh-quran.min.json --riwaya warsh"
     )
     print(
-        f"  python split_quran_text.py --input assets/text/hafs-quran.min.json  --riwaya hafs"
+        f"  python scripts/split_quran_text.py --input assets/text/complete/hafs-quran.min.json  --riwaya hafs"
     )
 
 

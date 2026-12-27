@@ -255,7 +255,12 @@
         <!-- Header -->
         <div class="header">
           <div class="header-inner">
-            <button id="prev-page" class="nav-btn">
+            <button
+              id="prev-page"
+              class="nav-btn"
+              title="الصفحة السابقة"
+              aria-label="الصفحة السابقة"
+            >
               <i class="bi bi-chevron-right"></i>
             </button>
             <div class="header-title-block">
@@ -270,7 +275,12 @@
                 ورش
               </button>
             </div>
-            <button id="next-page" class="nav-btn">
+            <button
+              id="next-page"
+              class="nav-btn"
+              title="الصفحة التالية"
+              aria-label="الصفحة التالية"
+            >
               <i class="bi bi-chevron-left"></i>
             </button>
           </div>
@@ -311,12 +321,18 @@
 
       <button
         class="ctrl-btn"
+        id="nav-prev-surah"
         onclick="bottomNavPrevSurah()"
         title="السورة السابقة"
       >
         <i class="bi bi-chevron-double-right"></i>
       </button>
-      <button class="ctrl-btn" onclick="bottomNavPrev()" title="الآية السابقة">
+      <button
+        class="ctrl-btn"
+        id="nav-prev-ayah"
+        onclick="bottomNavPrev()"
+        title="الآية السابقة"
+      >
         <i class="bi bi-skip-end-fill"></i>
       </button>
 
@@ -332,11 +348,17 @@
       <button class="ctrl-btn" onclick="stopAudio()" title="إيقاف">
         <i class="bi bi-stop-fill"></i>
       </button>
-      <button class="ctrl-btn" onclick="bottomNavNext()" title="الآية التالية">
+      <button
+        class="ctrl-btn"
+        id="nav-next-ayah"
+        onclick="bottomNavNext()"
+        title="الآية التالية"
+      >
         <i class="bi bi-skip-start-fill"></i>
       </button>
       <button
         class="ctrl-btn"
+        id="nav-next-surah"
         onclick="bottomNavNextSurah()"
         title="السورة التالية"
       >
@@ -442,6 +464,7 @@
               type="button"
               class="warsh-close-btn disabled"
               id="warshCloseBtn"
+              disabled
               data-bs-dismiss="modal"
             >
               فهمتُ، أكمل القراءة

@@ -134,7 +134,7 @@ assets/audio_cloud/
 تحتوي كل ملف سورة على أزواج account/token من شبكة CDN يستخدمها التطبيق لإعادة بناء روابط الصوت عند التشغيل. لإعادة التوليد:
 
 ```bash
-python split_reciters.py --scan assets/audio_cloud
+python scripts/split_reciters.py --scan assets/audio_cloud
 ```
 
 ## اختصارات لوحة المفاتيح

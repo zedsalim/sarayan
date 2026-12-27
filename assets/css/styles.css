@@ -65,7 +65,7 @@ body.light-mode {
 }
 
 /* Light mode specific overrides */
-body.light-mode body::before {
+body.light-mode::before {
   opacity: 0.25;
 }
 
@@ -667,6 +667,23 @@ audio#audio-player {
     color 0.25s ease;
 }
 
+/* ── Load error ── */
+.load-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 48px 16px;
+  font-family: var(--font-ui);
+  font-size: 1.1rem;
+  line-height: 1.8;
+  text-align: center;
+  color: var(--text-secondary);
+}
+.load-error .btn-custom {
+  width: auto;
+}
+
 /* ── Surah header & basmala ── */
 .sura-header {
   text-align: center;
@@ -902,15 +919,18 @@ audio#audio-player {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  /* closed state */
+  /* closed state — hidden, so its buttons can't be reached with Tab either */
+  visibility: hidden;
   opacity: 0;
   pointer-events: none;
   transform: translateY(12px);
   transition:
     opacity 0.2s ease,
-    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1),
+    visibility 0.2s;
 }
 .fab-speed-dial.open .fab-actions {
+  visibility: visible;
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
@@ -1003,27 +1023,6 @@ body.fullscreen-mode .header {
 }
 body.fullscreen-mode .quran-text-container {
   padding-top: 12px;
-}
-
-.fab-fullscreen-enter {
-  opacity: 1;
-  transform: scale(1);
-  pointer-events: auto;
-}
-body.fullscreen-mode .fab-fullscreen-enter {
-  opacity: 0;
-  transform: scale(0.5);
-  pointer-events: none;
-}
-.fab-fullscreen-exit {
-  opacity: 0;
-  transform: scale(0.5);
-  pointer-events: none;
-}
-body.fullscreen-mode .fab-fullscreen-exit {
-  opacity: 1;
-  transform: scale(1);
-  pointer-events: auto;
 }
 
 /* ── Modal base overrides ── */
@@ -1451,8 +1450,15 @@ textarea.report-input {
   .bottom-controls {
     display: none !important;
   }
-  .main-content {
+  /* The screen layout clips to one viewport; let the whole page print */
+  html,
+  body,
+  .app-shell,
+  .main-content,
+  .quran-text-container {
     height: auto;
+    max-height: none;
+    overflow: visible;
   }
   .quran-text-container {
     padding: 0;
